@@ -127,7 +127,54 @@ static mp_obj_t umnp_matvec(size_t n_args, const mp_obj_t *args) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(umnp_matvec_obj, 5, 5, umnp_matvec);
 
+// --- the whole op in C: a ring of output buffers (his ring.py in native code) + fused compute,
+// one call, returns a zero-copy memoryview of the result. No MicroPython allocation, minimal glue.
+#include <stdlib.h>
+#define RING_N 8
+static double *g_ring[RING_N];
+static size_t g_ring_sz[RING_N];
+static int g_ring_ptr;
+
+static double *ring_take(size_t n) {
+    int i = g_ring_ptr;
+    g_ring_ptr = (g_ring_ptr + 1) % RING_N;
+    if (g_ring_sz[i] != n) {           // (re)allocate a slot only when the size changes
+        free(g_ring[i]);
+        g_ring[i] = (double *)malloc(n * sizeof(double));
+        g_ring_sz[i] = g_ring[i] ? n : 0;
+    }
+    return g_ring[i];
+}
+
+// fma_ring(a, b, c) -> memoryview of a*b+c, computed into the next ring slot
+static mp_obj_t umnp_fma_ring(mp_obj_t ao, mp_obj_t bo, mp_obj_t co) {
+    size_t na, nb, nc;
+    double *a = buf_r(ao, &na), *b = buf_r(bo, &nb), *c = buf_r(co, &nc);
+    double *out = ring_take(na);
+    if (!out) { mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("umnp ring")); }
+    for (size_t i = 0; i < na; i++) out[i] = a[i] * b[i] + c[i];
+    return mp_obj_new_memoryview('d', na, out);
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(umnp_fma_ring_obj, umnp_fma_ring);
+
+// axpby_ring(sa, a, sb, b) -> memoryview of sa*a + sb*b in the next ring slot
+static mp_obj_t umnp_axpby_ring(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    double sa = mp_obj_get_float(args[0]);
+    size_t na, nb;
+    double *a = buf_r(args[1], &na);
+    double sb = mp_obj_get_float(args[2]);
+    double *b = buf_r(args[3], &nb);
+    double *out = ring_take(na);
+    if (!out) { mp_raise_msg(&mp_type_MemoryError, MP_ERROR_TEXT("umnp ring")); }
+    for (size_t i = 0; i < na; i++) out[i] = sa * a[i] + sb * b[i];
+    return mp_obj_new_memoryview('d', na, out);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(umnp_axpby_ring_obj, 4, 4, umnp_axpby_ring);
+
 static const mp_rom_map_elem_t umnp_globals_table[] = {
+    { MP_ROM_QSTR(MP_QSTR_fma_ring), MP_ROM_PTR(&umnp_fma_ring_obj) },
+    { MP_ROM_QSTR(MP_QSTR_axpby_ring), MP_ROM_PTR(&umnp_axpby_ring_obj) },
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_umnp) },
     { MP_ROM_QSTR(MP_QSTR_binop), MP_ROM_PTR(&umnp_binop_obj) },
     { MP_ROM_QSTR(MP_QSTR_binop_scalar), MP_ROM_PTR(&umnp_binop_scalar_obj) },

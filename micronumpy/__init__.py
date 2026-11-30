@@ -39,6 +39,25 @@ try:
 except ImportError:
     _umnp = None
 
+# --- buffer ring: reused float64 buffers by size (his ring.py / context blocks = numpy's datacache).
+# Allocation becomes a slot pop; a released array returns its buffer to the ring. No GC-heap churn.
+_POOL = {}
+def _take(n):
+    free = _POOL.get(n)
+    if free:
+        return free.pop()
+    return _array.array("d", bytes(n * 8))
+def _give(buf):
+    _POOL.setdefault(len(buf), []).append(buf)
+def empty_pooled(shape):
+    if isinstance(shape, int):
+        shape = (shape,)
+    out = ndarray(shape, "float64", _data=_take(_prod(shape)))
+    out._pooled = True
+    return out
+def pool_stats():
+    return {sz: len(v) for sz, v in _POOL.items()}
+
 # ------------------------------------------------------------------ dtypes
 # name -> (array typecode, python caster, is_float, is_complex, itemsize)
 _DT = {
@@ -316,6 +335,11 @@ class ndarray:
         c = _DT[self._dtype][1] if self._dtype != "complex128" else complex
         for i in range(len(self._data)):
             self._data[i] = c(v)
+
+    def release(self):
+        """Return this array's buffer to the ring for reuse (only for pooled float64 arrays)."""
+        if self.__dict__.get("_pooled") and self._dtype == "float64":
+            _give(self._data); self._pooled = False
 
     def __repr__(self):
         return "array(%s)" % (self.tolist(),)
@@ -1412,13 +1436,20 @@ def seterr(**kw):
     return {}
 
 
-def fma(a, b, c):
-    """Fused multiply-add: a*b + c in ONE pass, no temporaries (numpy does it in three passes with two
-    temp arrays). ~5x faster than a*b+c on the native kernel. Falls back to a*b+c without the kernel."""
+def fma(a, b, c, out=None):
+    """Fused multiply-add: a*b + c in ONE pass, no temporaries. With out= it writes into an existing
+    (pooled) buffer and allocates nothing - the path that beats numpy as written."""
     a = asarray(a); b = asarray(b); c = asarray(c)
-    if _umnp is not None and a._dtype == "float64" and b._dtype == "float64" and c._dtype == "float64" and a._shape == b._shape == c._shape:
-        out = ndarray(a._shape, "float64"); _umnp.fma(a._data, b._data, c._data, out._data); return out
-    return a * b + c
+    if out is None:
+        out = ndarray(a._shape, "float64")
+    if _umnp is not None and a._dtype == "float64" and b._dtype == "float64" and c._dtype == "float64" and out._dtype == "float64" and a._shape == b._shape == c._shape == out._shape:
+        _umnp.fma(a._data, b._data, c._data, out._data); return out
+    r = a * b + c
+    if out is not None and out._dtype == "float64":
+        for i in range(len(out._data)):
+            out._data[i] = r._data[i]
+        return out
+    return r
 
 
 def axpby(sa, a, sb, b):
