@@ -433,20 +433,34 @@ def _broadcast_shapes(s1, s2):
 
 
 def _binop(a, b, op, force_float=False, out_dtype=None):
-    aa = a if isinstance(a, ndarray) else None
-    bb = b if isinstance(b, ndarray) else None
-    if aa is None and bb is None:
+    a_arr = isinstance(a, ndarray)
+    b_arr = isinstance(b, ndarray)
+    if not a_arr and not b_arr:
         return op(a, b)
-    if aa is None:
-        aa = full(bb._shape, a, _scalar_dtype(a))
-    if bb is None:
-        bb = full(aa._shape, b, _scalar_dtype(b))
-    shape, s1, s2 = _broadcast_shapes(aa._shape, bb._shape)
-    dn = out_dtype or _result_dtype(aa, bb)
+    dn = out_dtype or _result_dtype(a, b)
     if force_float and dn not in ("float64", "complex128"):
         dn = "float64"
+    # --- fast paths: no per-element index math, no full() materialisation (2026-11-29, measured:
+    # the general strided path spends ~10x the useful work on index arithmetic per element).
+    if a_arr and not b_arr:              # array (op) scalar
+        out = ndarray(a._shape, dn); ad = a._data; od = out._data
+        for i in range(len(ad)):
+            od[i] = op(ad[i], b)
+        return out
+    if b_arr and not a_arr:              # scalar (op) array
+        out = ndarray(b._shape, dn); bd = b._data; od = out._data
+        for i in range(len(bd)):
+            od[i] = op(a, bd[i])
+        return out
+    if a._shape == b._shape:             # same-shape arrays: both are C-contiguous, so flat order lines up
+        out = ndarray(a._shape, dn); ad = a._data; bd = b._data; od = out._data
+        for i in range(len(ad)):
+            od[i] = op(ad[i], bd[i])
+        return out
+    # --- general broadcasting (unequal shapes only)
+    shape, s1, s2 = _broadcast_shapes(a._shape, b._shape)
     out = ndarray(shape, dn)
-    a1 = aa.reshape(s1); b1 = bb.reshape(s2)
+    a1 = a.reshape(s1); b1 = b.reshape(s2)
     st_a = a1._strides(); st_b = b1._strides()
     for flat, idx in enumerate(_ndindex(shape)):
         ia = _b.sum((i if d1 > 1 else 0) * st for i, d1, st in zip(idx, s1, st_a))
