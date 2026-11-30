@@ -216,12 +216,20 @@ class ndarray:
             axes = tuple(range(self.ndim - 1, -1, -1))
         newshape = tuple(self._shape[a] for a in axes)
         out = ndarray(newshape, self._dtype)
+        sd = self._data; od = out._data
+        if self.ndim == 2 and axes == (1, 0):   # the common M.T: tight double loop, no per-element index math
+            n, m = self._shape; p = 0
+            for j in range(m):
+                base = j
+                for i in range(n):
+                    od[p] = sd[base]; p += 1; base += m
+            return out
         st = self._strides()
         for flat, idx in enumerate(_ndindex(newshape)):
             src = [0] * self.ndim
             for k, a in enumerate(axes):
                 src[a] = idx[k]
-            out._data[flat] = self._data[_b.sum(i * s for i, s in zip(src, st))]
+            od[flat] = sd[_b.sum(i * s for i, s in zip(src, st))]
         return out
 
     def tolist(self):
