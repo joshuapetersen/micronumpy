@@ -505,16 +505,18 @@ def _floordiv(x, y):
     try:
         return x // y
     except ZeroDivisionError:
-        if x == 0:
-            return nan
-        return inf if (x > 0) else -inf
+        if isinstance(x, float) or isinstance(y, float):   # float // 0 -> +/-inf or nan
+            return nan if x == 0 else (inf if x > 0 else -inf)
+        return 0                                            # numpy: integer // 0 -> 0
 
 
 def _mod(x, y):
     try:
         return x % y
     except ZeroDivisionError:
-        return nan
+        if isinstance(x, float) or isinstance(y, float):    # float % 0 -> nan
+            return nan
+        return 0                                            # numpy: integer % 0 -> 0
 
 
 def _scalar_dtype(v):
@@ -1272,6 +1274,8 @@ def dot(a, b):
         return builtins.sum(x * y for x, y in zip(a._data, b._data))
     if a.ndim == 2 and b.ndim == 1:
         n, m = a._shape
+        if b._shape[0] != m:
+            raise ValueError("dot: inner dimensions do not match (%d vs %d)" % (m, b._shape[0]))
         if _umnp is not None and a._dtype == "float64" and b._dtype == "float64":
             out = ndarray((n,), "float64"); _umnp.matvec(a._data, b._data, out._data, n, m); return out
         return _from_flat([builtins.sum(a._data[i * m + k] * b._data[k] for k in range(m)) for i in range(n)], (n,), "float64")
@@ -1279,6 +1283,8 @@ def dot(a, b):
         m, p = b._shape
         return _from_flat([builtins.sum(a._data[k] * b._data[k * p + j] for k in range(m)) for j in range(p)], (p,), "float64")
     n, m = a._shape; m2, p = b._shape
+    if m != m2:
+        raise ValueError("dot: inner dimensions do not match (%d vs %d)" % (m, m2))
     out = ndarray((n, p), "float64")
     if _umnp is not None and a._dtype == "float64" and b._dtype == "float64":
         _umnp.matmul(a._data, b._data, out._data, n, m, p); return out

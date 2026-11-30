@@ -54,6 +54,14 @@ ck("dot", np.dot(a, a), 30.0)
 ck("div by zero op", (np.array([1.0, -2.0, 0.0]) / 0.0).tolist(), [float("inf"), float("-inf"), float("nan")])
 ck("mod by zero op", (np.array([1.0, 2.0]) % 0.0).tolist(), [float("nan"), float("nan")])
 ck("floordiv by zero op", (np.array([1.0, -2.0]) // 0.0).tolist(), [float("inf"), float("-inf")])
+ck("int // 0 -> 0", (np.array([1, 2]) // 0).tolist(), [0, 0])
+ck("int % 0 -> 0", (np.array([1, 2]) % 0).tolist(), [0, 0])
+_mm_ok = 0
+try:
+    np.dot(np.array([[1.0, 2, 3], [4, 5, 6]]), np.array([[1.0, 2], [3, 4]]))
+except ValueError:
+    _mm_ok = 1
+ck("mismatched dot raises (no OOB)", _mm_ok, 1)
 ck("maximum", np.maximum(np.array([1, 5, 2]), np.array([3, 1, 2])), [3, 5, 2])
 ck("where", np.where(a > 2, a, 0.0), [0.0, 0.0, 3.0, 4.0])
 ck("arange step", np.arange(1, 10, 2), [1, 3, 5, 7, 9])

@@ -70,6 +70,14 @@ with _np2.errstate(divide="ignore", invalid="ignore"):
     check("mod by zero (operator)", mnp.array([1.0, 2]) % 0.0, np.array([1.0, 2]) % 0.0)
     check("floordiv by zero (operator)", mnp.array([1.0, -2]) // 0.0, np.array([1.0, -2]) // 0.0)
     check("divide() fn by zero", mnp.divide(mnp.array([1.0, 0]), mnp.array([0.0, 0])), np.divide(np.array([1.0, 0]), np.array([0.0, 0])))
+with _np2.errstate(divide="ignore", invalid="ignore"):
+    check("int // 0 -> 0 (numpy)", mnp.array([1, 2]) // 0, np.array([1, 2]) // 0)
+    check("int % 0 -> 0 (numpy)", mnp.array([1, 2]) % 0, np.array([1, 2]) % 0)
+try:
+    mnp.dot(mnp.array([[1.0, 2, 3], [4, 5, 6]]), mnp.array([[1.0, 2], [3, 4]])); _mm_ok = False
+except ValueError:
+    _mm_ok = True
+check("mismatched dot raises ValueError (no OOB in C kernel)", _mm_ok, True)
 check("pow", a ** 2, na ** 2)
 check("neg", -a, -na)
 check("broadcast 2d+1d", mnp.arange(6).reshape(2, 3) + mnp.array([10, 20, 30]), np.arange(6).reshape(2, 3) + np.array([10, 20, 30]))
