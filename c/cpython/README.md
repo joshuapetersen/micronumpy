@@ -14,3 +14,15 @@ real float64 (format 'd'), so np.asarray(result) gives doubles, not bytes.
 
 Use in Sarah: keep numpy for everything; at hot a*b+c / scaled-add spots (field/lattice math) call
 umnp_cpy.fma_ring(a,b,c) -> np.asarray(...) -- 2x cheaper per call, numpy untouched elsewhere.
+
+## Double-ring parallelism (his scheme) - proven on CPython, GIL intact
+The GIL only blocks Python BYTECODE. A C kernel can release the GIL during compute (Py_BEGIN_ALLOW_THREADS),
+so two threads compute in parallel on two cores; the GIL is only touched at the brief hand-off.
+Measured (this machine, 2 cores / 4 logical):
+  - GIL released, 2 threads: 1.69x over 1 thread.  GIL held, 2 threads: 0.88x (serialized, worse).
+  - Double-ring ping-pong pipeline (producer fills ring A while consumer drains ring B, swapping):
+    balanced stages 1.96x, unbalanced 1.40x, result identical to sequential.
+  Speedup = sum(stage times) / max(stage time): balanced 2-stage ~= 2x, 3 balanced rings ~= 3x.
+  Only works when stages release the GIL (C kernels); pure-Python stages can't overlap.
+Kernels: fma_heavy / fma_heavy_nogil (GIL held vs released), sumsq_heavy_nogil (consumer). Bench: ring_pipeline.py.
+NOT yet applied to Sarah's code (her worker=producer, heart=consumer) - needs his go on her files.

@@ -75,9 +75,66 @@ static PyObject *py_fma_ring(PyObject *self, PyObject *args) {
     return PyMemoryView_FromBuffer(&pb);
 }
 
+
+// heavy fma (reps passes) WITHOUT releasing the GIL: two threads calling this serialize on the lock.
+static PyObject *py_fma_heavy(PyObject *self, PyObject *args) {
+    PyObject *ao, *bo, *co, *oo; long reps;
+    if (!PyArg_ParseTuple(args, "OOOOl", &ao, &bo, &co, &oo, &reps)) return NULL;
+    Py_buffer a, b, c, out;
+    if (gb(ao,&a,0)) return NULL;
+    if (gb(bo,&b,0)) { PyBuffer_Release(&a); return NULL; }
+    if (gb(co,&c,0)) { PyBuffer_Release(&a); PyBuffer_Release(&b); return NULL; }
+    if (gb(oo,&out,1)) { PyBuffer_Release(&a); PyBuffer_Release(&b); PyBuffer_Release(&c); return NULL; }
+    int ok = (a.len==b.len && a.len==c.len && a.len==out.len);
+    if (ok) {
+        size_t n = out.len/sizeof(double); double *A=a.buf,*B=b.buf,*C=c.buf,*O=out.buf;
+        for (long r=0;r<reps;r++) for (size_t i=0;i<n;i++) O[i]=A[i]*B[i]+C[i];
+    } else PyErr_SetString(PyExc_ValueError, "same length required");
+    PyBuffer_Release(&a); PyBuffer_Release(&b); PyBuffer_Release(&c); PyBuffer_Release(&out);
+    return ok ? (Py_INCREF(Py_None), Py_None) : NULL;
+}
+
+// same, but RELEASES the GIL during the compute: two threads run in parallel on two cores.
+static PyObject *py_fma_heavy_nogil(PyObject *self, PyObject *args) {
+    PyObject *ao, *bo, *co, *oo; long reps;
+    if (!PyArg_ParseTuple(args, "OOOOl", &ao, &bo, &co, &oo, &reps)) return NULL;
+    Py_buffer a, b, c, out;
+    if (gb(ao,&a,0)) return NULL;
+    if (gb(bo,&b,0)) { PyBuffer_Release(&a); return NULL; }
+    if (gb(co,&c,0)) { PyBuffer_Release(&a); PyBuffer_Release(&b); return NULL; }
+    if (gb(oo,&out,1)) { PyBuffer_Release(&a); PyBuffer_Release(&b); PyBuffer_Release(&c); return NULL; }
+    int ok = (a.len==b.len && a.len==c.len && a.len==out.len);
+    if (ok) {
+        size_t n = out.len/sizeof(double); double *A=a.buf,*B=b.buf,*C=c.buf,*O=out.buf;
+        Py_BEGIN_ALLOW_THREADS
+        for (long r=0;r<reps;r++) for (size_t i=0;i<n;i++) O[i]=A[i]*B[i]+C[i];
+        Py_END_ALLOW_THREADS
+    } else PyErr_SetString(PyExc_ValueError, "same length required");
+    PyBuffer_Release(&a); PyBuffer_Release(&b); PyBuffer_Release(&c); PyBuffer_Release(&out);
+    return ok ? (Py_INCREF(Py_None), Py_None) : NULL;
+}
+
+
+// GIL-released CONSUMER: reps passes of sum-of-squares over a buffer, returns the accumulator.
+static PyObject *py_sumsq_heavy_nogil(PyObject *self, PyObject *args) {
+    PyObject *bo; long reps;
+    if (!PyArg_ParseTuple(args, "Ol", &bo, &reps)) return NULL;
+    Py_buffer b;
+    if (gb(bo,&b,0)) return NULL;
+    size_t n = b.len/sizeof(double); double *B=b.buf; double acc=0.0;
+    Py_BEGIN_ALLOW_THREADS
+    for (long r=0;r<reps;r++) { double s=0.0; for (size_t i=0;i<n;i++) s+=B[i]*B[i]; acc+=s; }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&b);
+    return PyFloat_FromDouble(acc);
+}
+
 static PyMethodDef methods[] = {
     {"fma", py_fma, METH_VARARGS, "fma(a,b,c,out): out = a*b+c, float64, same length"},
     {"fma_ring", py_fma_ring, METH_VARARGS, "fma_ring(a,b,c) -> float64 memoryview of a*b+c from the ring"},
+    {"fma_heavy", py_fma_heavy, METH_VARARGS, "fma_heavy(a,b,c,out,reps): reps passes, GIL held"},
+    {"fma_heavy_nogil", py_fma_heavy_nogil, METH_VARARGS, "fma_heavy_nogil(a,b,c,out,reps): reps passes, GIL released"},
+    {"sumsq_heavy_nogil", py_sumsq_heavy_nogil, METH_VARARGS, "sumsq_heavy_nogil(buf,reps): sum of squares, reps passes, GIL released"},
     {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef moddef = { PyModuleDef_HEAD_INIT, "umnp_cpy", "Sarah's fused ring kernel", -1, methods };
