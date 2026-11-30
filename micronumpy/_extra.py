@@ -4,8 +4,7 @@ Built out toward full numpy coverage (his order, 2026-11-29: "WHY NO ALL OF NUMP
 SOMETHING AND ITS NOT THERE"). Everything here is pure Python over the core in __init__. The genuinely
 hard tail that isn't here yet is caught by __init__'s __getattr__, which names exactly what to build.
 """
-import math as _math
-import builtins as _b
+from . import _math, _b
 from . import (ndarray, asarray, array, _from_flat, _ufunc, _unop, _binop, _ndindex, _prod,
                zeros, ones, full, empty, arange, eye, _DT, _dtype_name, _axis_reduce, concatenate,
                dtype as _dtype, _is_seq)
@@ -306,9 +305,9 @@ def trapezoid(y, x=None, dx=1.0):
     return _b.sum(dx * (y[i + 1] + y[i]) / 2.0 for i in range(len(y) - 1))
 trapz = trapezoid
 def digitize(x, bins, right=False):
-    import bisect
+    from . import _bisect_left, _bisect_right
     x = asarray(x); bl = list(asarray(bins)._data)
-    f = bisect.bisect_left if right else bisect.bisect_right
+    f = _bisect_left if right else _bisect_right
     return _from_flat([f(bl, v) for v in x._data], x._shape, "int64")
 def histogram(a, bins=10, range=None):
     rng = range

@@ -13,8 +13,26 @@ try:
     import array as _array
 except ImportError:  # pragma: no cover
     raise
-import math as _math
-import builtins as _b
+import math as _mathmod
+try:
+    import builtins as _b
+except ImportError:  # pragma: no cover - extremely old runtimes
+    _b = __import__("builtins")
+
+
+class _MathShim:
+    """math, but a function missing from this runtime (some MicroPython builds lack log2, expm1,
+    asinh, nextafter, ...) returns a stub that raises only when called, so import never breaks."""
+    def __getattr__(self, name):
+        f = getattr(_mathmod, name, None)
+        if f is not None:
+            return f
+        def _missing(*a, **k):
+            raise NotImplementedError("micronumpy: math.%s is not in this runtime's math module" % name)
+        return _missing
+
+
+_math = _MathShim()
 
 # ------------------------------------------------------------------ dtypes
 # name -> (array typecode, python caster, is_float, is_complex, itemsize)
@@ -32,7 +50,9 @@ int8 = "int8"; int16 = "int16"; int32 = "int32"; int64 = "int64"
 uint8 = "uint8"; uint16 = "uint16"; uint32 = "uint32"; uint64 = "uint64"
 intp = "int64"; integer = "int64"; floating = "float64"
 complex128 = "complex128"; bool_ = "bool"
-pi = _math.pi; e = _math.e; inf = _math.inf; nan = _math.nan; newaxis = None
+pi = getattr(_mathmod, "pi", 3.141592653589793); e = getattr(_mathmod, "e", 2.718281828459045)
+inf = float("inf"); nan = float("nan"); newaxis = None
+Inf = inf; NINF = -inf; NAN = nan; euler_gamma = 0.5772156649015329
 
 
 def _dtype_name(dt):
@@ -193,7 +213,7 @@ class ndarray:
         if len(axes) == 1 and _is_seq(axes[0]):
             axes = tuple(axes[0])
         if not axes:
-            axes = tuple(range(self.ndim))[::-1]
+            axes = tuple(range(self.ndim - 1, -1, -1))
         newshape = tuple(self._shape[a] for a in axes)
         out = ndarray(newshape, self._dtype)
         st = self._strides()
@@ -323,6 +343,44 @@ def _ndindex(shape):
             idx[k] = 0
 
 
+def _bisect_right(a, x):
+    lo = 0; hi = len(a)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if x < a[mid]:
+            hi = mid
+        else:
+            lo = mid + 1
+    return lo
+
+
+def _bisect_left(a, x):
+    lo = 0; hi = len(a)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if a[mid] < x:
+            lo = mid + 1
+        else:
+            hi = mid
+    return lo
+
+
+def _slice_indices(sl, n):
+    """slice.indices(n) done by hand - MicroPython slice has start/stop/step but no .indices() method."""
+    step = 1 if sl.step is None else sl.step
+    if step > 0:
+        start = 0 if sl.start is None else (sl.start + n if sl.start < 0 else sl.start)
+        stop = n if sl.stop is None else (sl.stop + n if sl.stop < 0 else sl.stop)
+        start = 0 if start < 0 else (n if start > n else start)
+        stop = 0 if stop < 0 else (n if stop > n else stop)
+    else:
+        start = n - 1 if sl.start is None else (sl.start + n if sl.start < 0 else sl.start)
+        stop = -1 if sl.stop is None else (sl.stop + n if sl.stop < 0 else sl.stop)
+        start = -1 if start < -1 else (n - 1 if start > n - 1 else start)
+        stop = -1 if stop < -1 else (n - 1 if stop > n - 1 else stop)
+    return start, stop, step
+
+
 def _to_nested(data, shape, off, strides):
     if len(shape) == 0:
         return data[off]
@@ -424,7 +482,10 @@ def _ufunc(name, fn, force_float=True):
                 out._data[i] = fn(x._data[i])
             return out
         return fn(x)
-    f.__name__ = name
+    try:
+        f.__name__ = name
+    except (AttributeError, TypeError):
+        pass  # MicroPython closures don't allow setting __name__
     return f
 
 
@@ -463,7 +524,7 @@ def _getitem(a, key):
         if k is None:
             out_shape.append(1); ranges.append([0]); continue
         if isinstance(k, slice):
-            start, stop, step = k.indices(a._shape[ax])
+            start, stop, step = _slice_indices(k, a._shape[ax])
             r = list(range(start, stop, step))
             out_shape.append(len(r)); ranges.append([(v, ax) for v in r]); ax += 1
         else:
@@ -501,7 +562,7 @@ def _getitem(a, key):
         if k is None:
             idx_lists.append([("new", 0)]); continue
         if isinstance(k, slice):
-            start, stop, step = k.indices(a._shape[ax])
+            start, stop, step = _slice_indices(k, a._shape[ax])
             idx_lists.append([("ax", v, ax) for v in range(start, stop, step)]); ax += 1
         else:
             kk = int(k)
@@ -561,7 +622,7 @@ def _setitem(a, key, value):
         if k is None:
             continue
         if isinstance(k, slice):
-            start, stop, step = k.indices(a._shape[ax])
+            start, stop, step = _slice_indices(k, a._shape[ax])
             idx_lists.append([v for v in range(start, stop, step)]); ax += 1
         else:
             kk = int(k)
@@ -749,8 +810,8 @@ def absolute(x):
 abs = absolute  # noqa: A001 (numpy exposes np.abs)
 def conj(x):
     if isinstance(x, ndarray):
-        return _unop(x, lambda v: v.conjugate() if isinstance(v, complex) else v)
-    return x.conjugate() if isinstance(x, complex) else x
+        return _unop(x, lambda v: complex(v.real, -v.imag) if isinstance(v, complex) else v)
+    return complex(x.real, -x.imag) if isinstance(x, complex) else x
 conjugate = conj
 def angle(x):
     if isinstance(x, ndarray):
@@ -1126,8 +1187,7 @@ def bincount(a, minlength=0):
     return _from_flat(out, (m,), "int64")
 def searchsorted(a, v, side="left"):
     a = asarray(a)
-    import bisect
-    f = bisect.bisect_left if side == "left" else bisect.bisect_right
+    f = _bisect_left if side == "left" else _bisect_right
     data = list(a._data)
     if _is_seq(v):
         return _from_flat([f(data, x) for x in asarray(v)._data], None, "int64")
@@ -1161,7 +1221,7 @@ def dot(a, b):
 def vdot(a, b):
     a = asarray(a); b = asarray(b)
     import builtins
-    return builtins.sum((x.conjugate() if isinstance(x, complex) else x) * y for x, y in zip(a._data, b._data))
+    return builtins.sum((complex(x.real, -x.imag) if isinstance(x, complex) else x) * y for x, y in zip(a._data, b._data))
 def outer(a, b):
     a = asarray(a); b = asarray(b)
     n = len(a._data); m = len(b._data)
@@ -1192,8 +1252,7 @@ def interp(x, xp, fp):
             return fp[0]
         if xv >= xp[-1]:
             return fp[-1]
-        import bisect
-        i = bisect.bisect_right(list(xp), xv) - 1
+        i = _bisect_right(list(xp), xv) - 1
         t = (xv - xp[i]) / (xp[i + 1] - xp[i])
         return fp[i] + t * (fp[i + 1] - fp[i])
     if _is_seq(x):

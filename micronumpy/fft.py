@@ -76,7 +76,7 @@ def irfft(a, n=None):
             full[k] = spec[k]
     for k in range(1, (n + 1) // 2):
         if k < len(spec):
-            full[n - k] = spec[k].conjugate()
+            full[n - k] = complex(spec[k].real, -spec[k].imag)
     out = _fft(full, True)
     return _from_flat([v.real / n for v in out], (n,), "float64")
 
