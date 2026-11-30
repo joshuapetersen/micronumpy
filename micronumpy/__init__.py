@@ -34,6 +34,11 @@ class _MathShim:
 
 _math = _MathShim()
 
+try:
+    import umnp as _umnp          # native float64 kernels (MicroPython C module); absent on CPython
+except ImportError:
+    _umnp = None
+
 # ------------------------------------------------------------------ dtypes
 # name -> (array typecode, python caster, is_float, is_complex, itemsize)
 _DT = {
@@ -253,14 +258,14 @@ class ndarray:
         return self._data[self._flat_index(args)]
 
     # ---- arithmetic
-    def __add__(self, o): return _binop(self, o, lambda a, b: a + b)
-    def __radd__(self, o): return _binop(o, self, lambda a, b: a + b)
-    def __sub__(self, o): return _binop(self, o, lambda a, b: a - b)
-    def __rsub__(self, o): return _binop(o, self, lambda a, b: a - b)
-    def __mul__(self, o): return _binop(self, o, lambda a, b: a * b)
-    def __rmul__(self, o): return _binop(o, self, lambda a, b: a * b)
-    def __truediv__(self, o): return _binop(self, o, _div, force_float=True)
-    def __rtruediv__(self, o): return _binop(o, self, _div, force_float=True)
+    def __add__(self, o): return _binop(self, o, lambda a, b: a + b, op_code=0)
+    def __radd__(self, o): return _binop(o, self, lambda a, b: a + b, op_code=0)
+    def __sub__(self, o): return _binop(self, o, lambda a, b: a - b, op_code=1)
+    def __rsub__(self, o): return _binop(o, self, lambda a, b: a - b, op_code=1)
+    def __mul__(self, o): return _binop(self, o, lambda a, b: a * b, op_code=2)
+    def __rmul__(self, o): return _binop(o, self, lambda a, b: a * b, op_code=2)
+    def __truediv__(self, o): return _binop(self, o, _div, force_float=True, op_code=3)
+    def __rtruediv__(self, o): return _binop(o, self, _div, force_float=True, op_code=3)
     def __floordiv__(self, o): return _binop(self, o, _floordiv)
     def __rfloordiv__(self, o): return _binop(o, self, _floordiv)
     def __mod__(self, o): return _binop(self, o, _mod)
@@ -441,7 +446,7 @@ def _broadcast_shapes(s1, s2):
     return tuple(out), s1, s2
 
 
-def _binop(a, b, op, force_float=False, out_dtype=None):
+def _binop(a, b, op, force_float=False, out_dtype=None, op_code=None):
     a_arr = isinstance(a, ndarray)
     b_arr = isinstance(b, ndarray)
     if not a_arr and not b_arr:
@@ -449,20 +454,26 @@ def _binop(a, b, op, force_float=False, out_dtype=None):
     dn = out_dtype or _result_dtype(a, b)
     if force_float and dn not in ("float64", "complex128"):
         dn = "float64"
-    # --- fast paths: no per-element index math, no full() materialisation (2026-11-29, measured:
-    # the general strided path spends ~10x the useful work on index arithmetic per element).
+    # native float64 kernel when available (op_code is set only for +,-,*,/); else the Python loops below
+    use_c = _umnp is not None and op_code is not None and dn == "float64"
     if a_arr and not b_arr:              # array (op) scalar
         out = ndarray(a._shape, dn); ad = a._data; od = out._data
+        if use_c and a._dtype == "float64":
+            _umnp.binop_scalar(op_code, ad, float(b), od, 0); return out
         for i in range(len(ad)):
             od[i] = op(ad[i], b)
         return out
     if b_arr and not a_arr:              # scalar (op) array
         out = ndarray(b._shape, dn); bd = b._data; od = out._data
+        if use_c and b._dtype == "float64":
+            _umnp.binop_scalar(op_code, bd, float(a), od, 1); return out
         for i in range(len(bd)):
             od[i] = op(a, bd[i])
         return out
     if a._shape == b._shape:             # same-shape arrays: both are C-contiguous, so flat order lines up
         out = ndarray(a._shape, dn); ad = a._data; bd = b._data; od = out._data
+        if use_c and a._dtype == "float64" and b._dtype == "float64":
+            _umnp.binop(op_code, ad, bd, od); return out
         for i in range(len(ad)):
             od[i] = op(ad[i], bd[i])
         return out
@@ -879,13 +890,13 @@ def maximum(a, b):
 def minimum(a, b):
     return _binop(a, b, lambda x, y: x if x <= y else y)
 def add(a, b):
-    return _binop(a, b, lambda x, y: x + y)
+    return _binop(a, b, lambda x, y: x + y, op_code=0)
 def subtract(a, b):
-    return _binop(a, b, lambda x, y: x - y)
+    return _binop(a, b, lambda x, y: x - y, op_code=1)
 def multiply(a, b):
-    return _binop(a, b, lambda x, y: x * y)
+    return _binop(a, b, lambda x, y: x * y, op_code=2)
 def divide(a, b):
-    return _binop(a, b, _div, force_float=True)
+    return _binop(a, b, _div, force_float=True, op_code=3)
 true_divide = divide
 def power(a, b):
     return _binop(a, b, lambda x, y: x ** y)
@@ -923,6 +934,8 @@ def _axis_reduce(a, axis, fn, out_float=False):
 def sum(a, axis=None):
     a = asarray(a)
     import builtins
+    if axis is None and _umnp is not None and a._dtype == "float64":
+        return _umnp.fsum(a._data)
     return _axis_reduce(a, axis, builtins.sum)
 def prod(a, axis=None):
     a = asarray(a)
@@ -1259,12 +1272,16 @@ def dot(a, b):
         return builtins.sum(x * y for x, y in zip(a._data, b._data))
     if a.ndim == 2 and b.ndim == 1:
         n, m = a._shape
+        if _umnp is not None and a._dtype == "float64" and b._dtype == "float64":
+            out = ndarray((n,), "float64"); _umnp.matvec(a._data, b._data, out._data, n, m); return out
         return _from_flat([builtins.sum(a._data[i * m + k] * b._data[k] for k in range(m)) for i in range(n)], (n,), "float64")
     if a.ndim == 1 and b.ndim == 2:
         m, p = b._shape
         return _from_flat([builtins.sum(a._data[k] * b._data[k * p + j] for k in range(m)) for j in range(p)], (p,), "float64")
     n, m = a._shape; m2, p = b._shape
     out = ndarray((n, p), "float64")
+    if _umnp is not None and a._dtype == "float64" and b._dtype == "float64":
+        _umnp.matmul(a._data, b._data, out._data, n, m, p); return out
     for i in range(n):
         for j in range(p):
             out._data[i * p + j] = builtins.sum(a._data[i * m + k] * b._data[k * p + j] for k in range(m))
