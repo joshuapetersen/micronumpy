@@ -64,6 +64,12 @@ check("add", a + b, na + nb)
 check("sub", a - b, na - nb)
 check("mul scalar", a * 2, na * 2)
 check("div", b / a, nb / na)
+import numpy as _np2
+with _np2.errstate(divide="ignore", invalid="ignore"):
+    check("div by zero (operator)", mnp.array([1.0, -2, 0]) / 0.0, np.array([1.0, -2, 0]) / 0.0)
+    check("mod by zero (operator)", mnp.array([1.0, 2]) % 0.0, np.array([1.0, 2]) % 0.0)
+    check("floordiv by zero (operator)", mnp.array([1.0, -2]) // 0.0, np.array([1.0, -2]) // 0.0)
+    check("divide() fn by zero", mnp.divide(mnp.array([1.0, 0]), mnp.array([0.0, 0])), np.divide(np.array([1.0, 0]), np.array([0.0, 0])))
 check("pow", a ** 2, na ** 2)
 check("neg", -a, -na)
 check("broadcast 2d+1d", mnp.arange(6).reshape(2, 3) + mnp.array([10, 20, 30]), np.arange(6).reshape(2, 3) + np.array([10, 20, 30]))
