@@ -129,7 +129,61 @@ static PyObject *py_sumsq_heavy_nogil(PyObject *self, PyObject *args) {
     return PyFloat_FromDouble(acc);
 }
 
+// sum of squares with FOUR independent accumulators: no loop-carried chain, so the compiler can vectorize it.
+static double sumsq4(const double *B, size_t lo, size_t hi) {
+    double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; size_t i = lo;
+    for (; i + 4 <= hi; i += 4) { s0 += B[i]*B[i]; s1 += B[i+1]*B[i+1]; s2 += B[i+2]*B[i+2]; s3 += B[i+3]*B[i+3]; }
+    for (; i < hi; i++) s0 += B[i]*B[i];
+    return (s0 + s1) + (s2 + s3);
+}
+static PyObject *py_sumsq4_nogil(PyObject *self, PyObject *args) {
+    PyObject *bo;
+    if (!PyArg_ParseTuple(args, "O", &bo)) return NULL;
+    Py_buffer b;
+    if (gb(bo,&b,0)) return NULL;
+    size_t n = b.len/sizeof(double); double r;
+    Py_BEGIN_ALLOW_THREADS
+    r = sumsq4((const double *)b.buf, 0, n);
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&b);
+    return PyFloat_FromDouble(r);
+}
+
+// FUSED one pass: sum over [lo,hi) of (a*b+c)^2. The intermediate array is never written or re-read.
+// GIL released; two threads can each take half the range on two cores.
+static PyObject *py_fma_sumsq_nogil(PyObject *self, PyObject *args) {
+    PyObject *ao, *bo, *co; Py_ssize_t lo, hi;
+    if (!PyArg_ParseTuple(args, "OOOnn", &ao, &bo, &co, &lo, &hi)) return NULL;
+    Py_buffer a, b, c;
+    if (gb(ao,&a,0)) return NULL;
+    if (gb(bo,&b,0)) { PyBuffer_Release(&a); return NULL; }
+    if (gb(co,&c,0)) { PyBuffer_Release(&a); PyBuffer_Release(&b); return NULL; }
+    if (!same_len(&a,&b,&c)) { PyBuffer_Release(&a); PyBuffer_Release(&b); PyBuffer_Release(&c); return NULL; }
+    Py_ssize_t n = a.len / (Py_ssize_t)sizeof(double);
+    if (lo < 0 || hi > n || lo > hi) {
+        PyBuffer_Release(&a); PyBuffer_Release(&b); PyBuffer_Release(&c);
+        PyErr_SetString(PyExc_IndexError, "umnp_cpy.fma_sumsq_nogil: need 0 <= lo <= hi <= len");
+        return NULL;
+    }
+    const double *A = a.buf, *B = b.buf, *C = c.buf; double r;
+    Py_BEGIN_ALLOW_THREADS
+    {
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0; Py_ssize_t i = lo;
+        for (; i + 4 <= hi; i += 4) {
+            double x0 = A[i]*B[i]+C[i], x1 = A[i+1]*B[i+1]+C[i+1], x2 = A[i+2]*B[i+2]+C[i+2], x3 = A[i+3]*B[i+3]+C[i+3];
+            s0 += x0*x0; s1 += x1*x1; s2 += x2*x2; s3 += x3*x3;
+        }
+        for (; i < hi; i++) { double x = A[i]*B[i]+C[i]; s0 += x*x; }
+        r = (s0 + s1) + (s2 + s3);
+    }
+    Py_END_ALLOW_THREADS
+    PyBuffer_Release(&a); PyBuffer_Release(&b); PyBuffer_Release(&c);
+    return PyFloat_FromDouble(r);
+}
+
 static PyMethodDef methods[] = {
+    {"sumsq4_nogil", py_sumsq4_nogil, METH_VARARGS, "sumsq4_nogil(buf): sum of squares, 4 accumulators (vectorizable), GIL released"},
+    {"fma_sumsq_nogil", py_fma_sumsq_nogil, METH_VARARGS, "fma_sumsq_nogil(a,b,c,lo,hi): sum of (a*b+c)^2 over [lo,hi), one pass, no intermediate, GIL released"},
     {"fma", py_fma, METH_VARARGS, "fma(a,b,c,out): out = a*b+c, float64, same length"},
     {"fma_ring", py_fma_ring, METH_VARARGS, "fma_ring(a,b,c) -> float64 memoryview of a*b+c from the ring"},
     {"fma_heavy", py_fma_heavy, METH_VARARGS, "fma_heavy(a,b,c,out,reps): reps passes, GIL held"},
