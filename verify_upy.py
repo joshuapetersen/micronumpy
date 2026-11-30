@@ -20,6 +20,10 @@ def approx(a, b, tol=1e-6):
             return False
         return all(approx(x, y, tol) for x, y in zip(a, b))
     try:
+        if math.isnan(a) or math.isnan(b):
+            return math.isnan(a) and math.isnan(b)
+        if math.isinf(a) or math.isinf(b):
+            return a == b
         return abs(a - b) <= tol + tol * abs(b)
     except TypeError:
         return a == b
