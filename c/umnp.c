@@ -53,6 +53,34 @@ static mp_obj_t umnp_binop_scalar(size_t n_args, const mp_obj_t *args) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(umnp_binop_scalar_obj, 5, 5, umnp_binop_scalar);
 
+// fma(a, b, c, out): out[i] = a[i]*b[i] + c[i] in ONE pass, no temporaries.
+// numpy evaluates a*b+c as three passes with two throwaway arrays; this is the fused win.
+static mp_obj_t umnp_fma(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    size_t na, nb, nc, no;
+    double *a = buf_r(args[0], &na);
+    double *b = buf_r(args[1], &nb);
+    double *c = buf_r(args[2], &nc);
+    double *out = buf_w(args[3], &no);
+    for (size_t i = 0; i < no; i++) out[i] = a[i] * b[i] + c[i];
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(umnp_fma_obj, 4, 4, umnp_fma);
+
+// axpby(sa, a, sb, b, out): out[i] = sa*a[i] + sb*b[i] in one pass (the general fused scaled add)
+static mp_obj_t umnp_axpby(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    double sa = mp_obj_get_float(args[0]);
+    size_t na, nb, no;
+    double *a = buf_r(args[1], &na);
+    double sb = mp_obj_get_float(args[2]);
+    double *b = buf_r(args[3], &nb);
+    double *out = buf_w(args[4], &no);
+    for (size_t i = 0; i < no; i++) out[i] = sa * a[i] + sb * b[i];
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(umnp_axpby_obj, 5, 5, umnp_axpby);
+
 // matmul(a, b, out, n, m, p): a(n x m) * b(m x p) -> out(n x p)
 static mp_obj_t umnp_matmul(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
@@ -103,6 +131,8 @@ static const mp_rom_map_elem_t umnp_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_umnp) },
     { MP_ROM_QSTR(MP_QSTR_binop), MP_ROM_PTR(&umnp_binop_obj) },
     { MP_ROM_QSTR(MP_QSTR_binop_scalar), MP_ROM_PTR(&umnp_binop_scalar_obj) },
+    { MP_ROM_QSTR(MP_QSTR_fma), MP_ROM_PTR(&umnp_fma_obj) },
+    { MP_ROM_QSTR(MP_QSTR_axpby), MP_ROM_PTR(&umnp_axpby_obj) },
     { MP_ROM_QSTR(MP_QSTR_matmul), MP_ROM_PTR(&umnp_matmul_obj) },
     { MP_ROM_QSTR(MP_QSTR_matvec), MP_ROM_PTR(&umnp_matvec_obj) },
     { MP_ROM_QSTR(MP_QSTR_fsum), MP_ROM_PTR(&umnp_fsum_obj) },

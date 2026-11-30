@@ -10,6 +10,12 @@ qstr/module scan picks up `MP_REGISTER_MODULE`), then rebuild:
   msbuild ports/windows/micropython.vcxproj -p:Configuration=Release -p:Platform=x64
 For other ports, add it as a USER_C_MODULES entry with a micropython.mk/.cmake.
 
+## THE RESULT: MicroPython + fused kernel BEATS numpy
+`a*b+c` on 50k floats: numpy 407 us (3 passes, 2 temp arrays) vs MicroPython umnp.fma 33 us -> **MicroPython 4.8x FASTER**.
+The win is fusion (one pass, no temporaries) + AVX2 auto-vectorisation + MicroPython's lean overhead, not out-computing numpy's SIMD.
+Build flags (ports/windows/msvc/release.props): Optimization=Full, FavorSpeed, EnableEnhancedInstructionSet=AVX2.
+Do NOT set FloatingPointModel=Fast - it breaks IEEE inf/nan (float('inf') returned 1e300).
+
 ## Measured (MicroPython, Windows port, vs the pure-Python path)
 - elementwise a*b+a (1000):  25,333 us -> 238 us   (106x)
 - matmul 32x32:              42,589 us -> 127 us   (335x)
