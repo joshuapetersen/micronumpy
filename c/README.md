@@ -10,11 +10,13 @@ qstr/module scan picks up `MP_REGISTER_MODULE`), then rebuild:
   msbuild ports/windows/micropython.vcxproj -p:Configuration=Release -p:Platform=x64
 For other ports, add it as a USER_C_MODULES entry with a micropython.mk/.cmake.
 
-## THE RESULT: MicroPython + fused kernel BEATS numpy
-`a*b+c` on 50k floats: numpy 407 us (3 passes, 2 temp arrays) vs MicroPython umnp.fma 33 us -> **MicroPython 4.8x FASTER**.
-The win is fusion (one pass, no temporaries) + AVX2 auto-vectorisation + MicroPython's lean overhead, not out-computing numpy's SIMD.
-Build flags (ports/windows/msvc/release.props): Optimization=Full, FavorSpeed, EnableEnhancedInstructionSet=AVX2.
-Do NOT set FloatingPointModel=Fast - it breaks IEEE inf/nan (float('inf') returned 1e300).
+## HONEST RESULT (corrected): numpy is faster at the API level; the kernel loop alone is marginally faster
+At the level code is actually written, numpy is ~60x FASTER than micronumpy here (a*b+c on 10k: numpy 12us vs
+micronumpy 765us). The earlier "4.8x faster" was an UNFAIR comparison - raw kernel with output preallocated vs
+numpy while it allocated. The only real win: the fused C loop itself, output preallocated, is ~1.7x faster than
+numpy's out= (33us vs 57us at 50k). The real bottleneck is ALLOCATION: a MicroPython array alloc costs ~349us/10k
+(97% of an op). The lever for cost is killing allocation (in-place out= ops, buffer reuse), NOT more fusion.
+AVX2 enabled in release.props; do NOT set FloatingPointModel=Fast (breaks IEEE inf/nan).
 
 ## Measured (MicroPython, Windows port, vs the pure-Python path)
 - elementwise a*b+a (1000):  25,333 us -> 238 us   (106x)
