@@ -251,8 +251,8 @@ class ndarray:
     def __rsub__(self, o): return _binop(o, self, lambda a, b: a - b)
     def __mul__(self, o): return _binop(self, o, lambda a, b: a * b)
     def __rmul__(self, o): return _binop(o, self, lambda a, b: a * b)
-    def __truediv__(self, o): return _binop(self, o, lambda a, b: a / b, force_float=True)
-    def __rtruediv__(self, o): return _binop(o, self, lambda a, b: a / b, force_float=True)
+    def __truediv__(self, o): return _binop(self, o, _div, force_float=True)
+    def __rtruediv__(self, o): return _binop(o, self, _div, force_float=True)
     def __floordiv__(self, o): return _binop(self, o, lambda a, b: a // b)
     def __rfloordiv__(self, o): return _binop(o, self, lambda a, b: a // b)
     def __mod__(self, o): return _binop(self, o, lambda a, b: a % b)
@@ -467,6 +467,34 @@ def _binop(a, b, op, force_float=False, out_dtype=None):
         ib = _b.sum((i if d2 > 1 else 0) * st for i, d2, st in zip(idx, s2, st_b))
         out._data[flat] = op(a1._data[ia], b1._data[ib])
     return out
+
+
+def _div(x, y):
+    """True division the numpy way: x/0 -> +/-inf, 0/0 -> nan, instead of raising ZeroDivisionError."""
+    try:
+        return x / y
+    except ZeroDivisionError:
+        if isinstance(x, complex) or isinstance(y, complex):
+            return complex(nan, nan)
+        if x == 0:
+            return nan
+        return inf if x > 0 else -inf
+
+
+def _floordiv(x, y):
+    try:
+        return x // y
+    except ZeroDivisionError:
+        if x == 0:
+            return nan
+        return inf if (x > 0) else -inf
+
+
+def _mod(x, y):
+    try:
+        return x % y
+    except ZeroDivisionError:
+        return nan
 
 
 def _scalar_dtype(v):
@@ -848,12 +876,12 @@ def subtract(a, b):
 def multiply(a, b):
     return _binop(a, b, lambda x, y: x * y)
 def divide(a, b):
-    return _binop(a, b, lambda x, y: x / y, force_float=True)
+    return _binop(a, b, _div, force_float=True)
 true_divide = divide
 def power(a, b):
     return _binop(a, b, lambda x, y: x ** y)
 def mod(a, b):
-    return _binop(a, b, lambda x, y: x % y)
+    return _binop(a, b, _mod)
 remainder = mod
 def fmax(a, b):
     return maximum(a, b)

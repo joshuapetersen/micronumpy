@@ -34,7 +34,8 @@ logaddexp = lambda a, b: _binop(a, b, lambda x, y: _math.log(_math.exp(x) + _mat
 logaddexp2 = lambda a, b: _binop(a, b, lambda x, y: _math.log2(2.0 ** x + 2.0 ** y))
 float_power = lambda a, b: _binop(a, b, lambda x, y: float(x) ** float(y), force_float=True)
 fmod = lambda a, b: _binop(a, b, _math.fmod)
-floor_divide = lambda a, b: _binop(a, b, lambda x, y: x // y)
+from . import _floordiv, _mod as _modfn
+floor_divide = lambda a, b: _binop(a, b, _floordiv)
 nextafter = lambda a, b: _binop(a, b, _math.nextafter)
 spacing = _ufunc("spacing", lambda x: _math.nextafter(x, _math.inf) - x)
 
@@ -52,7 +53,7 @@ def frexp(x):
 def ldexp(a, b):
     return _binop(a, b, _math.ldexp, force_float=True)
 def divmod_(a, b):
-    return floor_divide(a, b), _binop(a, b, lambda x, y: x % y)
+    return floor_divide(a, b), _binop(a, b, _modfn)
 
 
 # integer / bitwise / logical
