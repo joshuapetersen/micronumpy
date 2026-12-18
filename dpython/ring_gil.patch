@@ -1,0 +1,130 @@
+From a4396f68184ad2c64afcfa05156753dd8d59606d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 30 Nov 2026 01:39:39 -0500
+Subject: [PATCH] Dpython: ring hand-off in the GIL (his design), C/D A/B
+ tested, plus bench vs numpy
+
+Waiters take a ticket and wait on their own ring slot (64 slots, one condvar each);
+release serves the next ticket FIFO and wakes only that slot. Abandoned tickets are
+skipped so the ring cannot stall.
+
+Measured on this machine vs stock 3.13.15 (C), interleaved runs:
+  worst heart wake-up under 3 hogs: C 186-245 ms, D 51-55 ms
+  4-thread throughput: C 32.6-33.8M, D 38.7-42.9M (~+24%)
+  single-thread and 1-hog control: no difference
+Correctness: 80-thread stress OK; test_threading/test_thread/test_threading_local
+270 tests pass on D. Full CPython test suite not run.
+bench_vs.py: his kernels vs numpy; raw runs in ab/vs/vs2/vs3.jsonl.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MWidxRKr1sjPgnuENu5zx2
+---
+ Include/internal/pycore_gil.h |  7 +++++++
+ Python/ceval_gil.c            | 34 +++++++++++++++++++++++++++++++---
+ 2 files changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/Include/internal/pycore_gil.h b/Include/internal/pycore_gil.h
+index a2de507..73ee385 100644
+--- a/Include/internal/pycore_gil.h
++++ b/Include/internal/pycore_gil.h
+@@ -52,6 +52,13 @@ struct _gil_runtime_state {
+        the above variables. */
+     PyCOND_T cond;
+     PyMUTEX_T mutex;
++    /* Dpython: his ring hand-off. A waiter takes a ticket and waits on its own ring
++       slot; release serves the next ticket in FIFO order and wakes only that slot
++       (no thundering herd, no starvation). A ticket abandoned by a thread that must
++       exit is marked in its slot's skip, so the ring never stalls on it. */
++    unsigned long ring_next;
++    unsigned long ring_serving;
++    struct { PyCOND_T cond; unsigned long skip; } ring[64];
+ #ifdef FORCE_SWITCHING
+     /* This condition variable helps the GIL-releasing thread wait for
+        a GIL-awaiting thread to be scheduled and take the GIL. */
+diff --git a/Python/ceval_gil.c b/Python/ceval_gil.c
+index a1433e5..0bc47c7 100644
+--- a/Python/ceval_gil.c
++++ b/Python/ceval_gil.c
+@@ -136,6 +136,10 @@ update_eval_breaker_for_thread(PyInterpreterState *interp, PyThreadState *tstate
+ #define COND_SIGNAL(cond) \
+     if (PyCOND_SIGNAL(&(cond))) { \
+         Py_FatalError("PyCOND_SIGNAL(" #cond ") failed"); };
++#define COND_BROADCAST(cond) \
++    if (PyCOND_BROADCAST(&(cond))) { \
++        Py_FatalError("PyCOND_BROADCAST(" #cond ") failed"); };
++#define GIL_RING_N 64
+ #define COND_WAIT(cond, mut) \
+     if (PyCOND_WAIT(&(cond), &(mut))) { \
+         Py_FatalError("PyCOND_WAIT(" #cond ") failed"); };
+@@ -177,6 +181,12 @@ static void create_gil(struct _gil_runtime_state *gil)
+ #ifdef FORCE_SWITCHING
+     COND_INIT(gil->switch_cond);
+ #endif
++    gil->ring_next = 0;
++    gil->ring_serving = 0;
++    for (int i = 0; i < GIL_RING_N; i++) {
++        COND_INIT(gil->ring[i].cond);
++        gil->ring[i].skip = (unsigned long)-1;
++    }
+     _Py_atomic_store_ptr_relaxed(&gil->last_holder, 0);
+     _Py_ANNOTATE_RWLOCK_CREATE(&gil->locked);
+     _Py_atomic_store_int_release(&gil->locked, 0);
+@@ -187,6 +197,9 @@ static void destroy_gil(struct _gil_runtime_state *gil)
+     /* some pthread-like implementations tie the mutex to the cond
+      * and must have the cond destroyed first.
+      */
++    for (int i = 0; i < GIL_RING_N; i++) {
++        COND_FINI(gil->ring[i].cond);
++    }
+     COND_FINI(gil->cond);
+     MUTEX_FINI(gil->mutex);
+ #ifdef FORCE_SWITCHING
+@@ -215,7 +228,11 @@ drop_gil_impl(PyThreadState *tstate, struct _gil_runtime_state *gil)
+     if (tstate != NULL) {
+         tstate->_status.holds_gil = 0;
+     }
+-    COND_SIGNAL(gil->cond);
++    gil->ring_serving++;
++    while (gil->ring[gil->ring_serving % GIL_RING_N].skip == gil->ring_serving) {
++        gil->ring_serving++;
++    }
++    COND_BROADCAST(gil->ring[gil->ring_serving % GIL_RING_N].cond);
+     MUTEX_UNLOCK(gil->mutex);
+ }
+ 
+@@ -329,12 +346,14 @@ take_gil(PyThreadState *tstate)
+     MUTEX_LOCK(gil->mutex);
+ 
+     int drop_requested = 0;
+-    while (_Py_atomic_load_int_relaxed(&gil->locked)) {
++    unsigned long my_ticket = gil->ring_next++;
++    PyCOND_T *my_cond = &gil->ring[my_ticket % GIL_RING_N].cond;
++    while (_Py_atomic_load_int_relaxed(&gil->locked) || gil->ring_serving != my_ticket) {
+         unsigned long saved_switchnum = gil->switch_number;
+ 
+         unsigned long interval = (gil->interval >= 1 ? gil->interval : 1);
+         int timed_out = 0;
+-        COND_TIMED_WAIT(gil->cond, gil->mutex, interval, timed_out);
++        COND_TIMED_WAIT(*my_cond, gil->mutex, interval, timed_out);
+ 
+         /* If we timed out and no switch occurred in the meantime, it is time
+            to ask the GIL-holding thread to drop it. */
+@@ -345,6 +364,15 @@ take_gil(PyThreadState *tstate)
+             PyThreadState *holder_tstate =
+                 (PyThreadState*)_Py_atomic_load_ptr_relaxed(&gil->last_holder);
+             if (_PyThreadState_MustExit(tstate)) {
++                gil->ring[my_ticket % GIL_RING_N].skip = my_ticket;
++                if (gil->ring_serving == my_ticket &&
++                    !_Py_atomic_load_int_relaxed(&gil->locked)) {
++                    gil->ring_serving++;
++                    while (gil->ring[gil->ring_serving % GIL_RING_N].skip == gil->ring_serving) {
++                        gil->ring_serving++;
++                    }
++                    COND_BROADCAST(gil->ring[gil->ring_serving % GIL_RING_N].cond);
++                }
+                 MUTEX_UNLOCK(gil->mutex);
+                 // gh-96387: If the loop requested a drop request in a previous
+                 // iteration, reset the request. Otherwise, drop_gil() can
+-- 
+2.55.0.windows.5
+
