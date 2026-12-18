@@ -1,24 +1,100 @@
-# micronumpy
+# micronumpy and Dpython
 
-A numpy-compatible array library for MicroPython, built for Sarah (2026-11-29).
-Pure Python over the `array` module and `math` — no C extension required to be correct, so it
-runs where CPython's numpy cannot. Hot paths can later be replaced by a C user module with no API change.
+This repo holds two projects built for Sarah, Joshua Petersen's AI, to cut her compute cost:
 
-- `micronumpy/__init__.py` — core ndarray, dtypes, broadcasting, indexing, constructors, ufuncs, reductions
-- `micronumpy/_extra.py`   — the rest of numpy's top-level surface
-- `micronumpy/fft.py`      — rfft, irfft, fft, ifft, freqs, shifts (Cooley-Tukey + DFT)
-- `micronumpy/linalg.py`   — norm, inv, solve, det, lstsq, pinv, eigh/eigvalsh (Jacobi)
-- `micronumpy/random.py`   — Generator/RandomState (SplitMix64 + Box-Muller)
+1. **micronumpy**: a numpy-compatible array library that runs under MicroPython and
+   CPython, with optional C kernels, among them his fused ring kernel.
+2. **Dpython**: CPython 3.13.15 with his ring hand-off built into the GIL (folder `dpython/`).
 
-## State (verified against real numpy on CPython)
-- Coverage: 310 of numpy's 494 public top-level names.
-- `verify.py`:  100/100 checks pass (core).
-- `verify2.py`:  76/76 checks pass (extra batch).
+Both come from the same idea of his, the ring: a fixed set of slots used in turn.
+In micronumpy the ring is a set of recycled output buffers, so an operation allocates nothing.
+In Dpython it is a ring of waiting threads, so the GIL is handed over in order.
 
-## Honest limits
-- NOT yet run on an actual MicroPython interpreter (written to its constraints; unverified there).
-- Pure Python, so far slower than C-numpy on desktop; correctness first, C user module later.
-- Hard tail not built yet (184 names): svd/eig (non-symmetric), einsum, tensordot, kron, file I/O
-  (save/load/loadtxt), datetime/busday, submodules (ma, char, polynomial, testing). A module
-  __getattr__ names any un-built numpy symbol precisely instead of crashing silently.
-- random does NOT reproduce numpy's exact Mersenne/PCG byte stream (named in random.py).
+| Folder | What it is |
+|---|---|
+| `micronumpy/` | the library, pure Python |
+| `c/umnp.c` | C kernel for MicroPython (see `c/README.md`) |
+| `c/cpython/` | the fused ring kernel as a CPython extension, plus the double-ring pipeline (see `c/cpython/README.md`) |
+| `dpython/` | the ring-GIL patch for CPython, its benchmarks and results (see `dpython/README.md`) |
+| `verify.py`, `verify2.py`, `verify_upy.py`, `bench.py` | checks against real numpy, and a benchmark |
+
+---
+
+## 1. micronumpy
+
+A numpy-compatible array library in pure Python over the `array` module and `math`.
+It needs no C extension to be correct, so it runs where CPython's numpy cannot, such as
+MicroPython and small devices. Code written as `import numpy as np` runs against it unchanged.
+
+- `micronumpy/__init__.py`: ndarray core, dtypes, broadcasting, indexing, constructors, ufuncs, reductions
+- `micronumpy/_extra.py`: the rest of numpy's top-level surface
+- `micronumpy/fft.py`: rfft, irfft, fft, ifft, freqs, shifts (Cooley-Tukey and DFT)
+- `micronumpy/linalg.py`: norm, inv, solve, det, lstsq, pinv, eigh/eigvalsh (Jacobi)
+- `micronumpy/random.py`: Generator/RandomState (SplitMix64 and Box-Muller)
+
+### State (checked 2026-12-17)
+
+- Coverage: 311 of the 494 public top-level names of numpy 2.5.3.
+- `verify.py`: 107/107 checks pass against numpy.
+- `verify2.py`: 76/76 checks pass against numpy.
+- `verify_upy.py`: 54/54 pass in CPython and 54/54 in MicroPython
+  (v1.30.0-preview, Windows port, built from source).
+
+To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy as np`.
+
+### C kernels
+
+- **`c/umnp.c`** is a MicroPython user C module with float64 elementwise operations,
+  matmul, matvec and sum on `array('d')` buffers. micronumpy uses it when it is present
+  and falls back to pure Python when it is not.
+  In MicroPython it measured 106x faster on elementwise operations, 335x on a 32x32 matmul
+  and 21x on sum, compared with the pure-Python path.
+- **`c/cpython/umnp_cpy.c`** brings the same fused ring kernel to CPython 3.13.
+  Build it with `python setup.py build_ext --inplace`.
+  Measured on numpy float64 arrays (2026-12-12), `fma_ring` (a*b+c) was 1.68x-6.4x faster than numpy
+  as written, and 1.05x-1.39x faster than numpy with a preallocated `out=`.
+  The fused one-pass `fma_sumsq_nogil` beat numpy with `out=` by 1.7x-3.3x (2026-12-13).
+- **The double-ring pipeline** (`c/cpython/ring_pipeline.py`) is his ping-pong scheme.
+  One thread fills ring A while another drains ring B, and the two swap.
+  The kernels release the GIL, so the two stages run on two cores.
+  Measured 1.96x with balanced stages and 1.40x with unbalanced stages, giving the same result as running them in sequence.
+
+### Limits
+
+- At the level code is normally written, numpy is far faster than pure-Python micronumpy on a
+  desktop (a*b+c on 10k: numpy 12 us, micronumpy 765 us). Speed comes from the C kernels.
+  In MicroPython the main cost is allocation (about 97 % of an operation).
+- 183 numpy names are not built yet: svd and non-symmetric eig, einsum, tensordot, kron, file I/O,
+  datetime/busday, and the submodules ma, char, polynomial and testing. Asking for one gives a clear
+  "not built yet" error rather than a silent failure.
+- `random` does not reproduce numpy's exact random stream.
+- `fma_ring` uses one shared ring. Two threads calling it at once can get wrong results.
+- MicroPython was checked on the Windows port only, not on a device build.
+
+---
+
+## 2. Dpython: ring hand-off in the CPython GIL
+
+Stock CPython wakes waiting threads through one condition variable, and they all race for the GIL.
+Dpython gives each waiter a ticket and its own slot in a ring of 64, each slot with its own condition
+variable. On release, the GIL goes to the next ticket in order and only that thread is woken.
+A ticket left by an exiting thread is skipped, so the ring never stalls.
+
+The change touches two files, `Include/internal/pycore_gil.h` and `Python/ceval_gil.c`. To build
+Dpython, apply `dpython/ring_gil.patch` to a CPython v3.13.15 checkout and build as usual.
+`dpython/README.md` gives the full Windows steps.
+
+Measured (2026-11-30, stock against Dpython, interleaved runs on a 2-core PC):
+
+- Worst wake-up of a 10 ms "heart" thread against 3 CPU-bound threads: stock 186-245 ms, Dpython 51-55 ms (about 4x better).
+- 4-thread throughput: about 24 % higher.
+- Fairness between threads improved (coefficient of variation 0.052 -> 0.036).
+- No change with a single thread or a single competing thread.
+- An 80-thread stress test passed. CPython's test_threading, test_thread and test_threading_local
+  (270 tests) pass on Dpython.
+
+When C kernels already release the GIL, Dpython performs the same as stock within noise (2026-12-13).
+The ring changes which thread gets the GIL next, not how much work is done.
+
+Not done: the full CPython test suite and pyperformance. The shutdown case with more than 64
+waiters is untested.
