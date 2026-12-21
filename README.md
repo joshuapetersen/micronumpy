@@ -62,7 +62,10 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
 ### Limits
 
 - At the level code is normally written, numpy is far faster than pure-Python micronumpy on a
-  desktop (a*b+c on 10k: numpy 12 us, micronumpy 765 us). Speed comes from the C kernels.
+  desktop (a*b+c on 10k: numpy 12 us, micronumpy 765 us). numpy is C too, so being written in C is not
+  what beats it: the gain over numpy comes from his designs, the ring buffer (output slots reused, no
+  allocation per call), the fused one-pass kernels (no intermediate array) and the double-ring pipeline
+  (two stages on two cores).
   In MicroPython the main cost is allocation (about 97 % of an operation).
 - 183 numpy names are not built yet: svd and non-symmetric eig, einsum, tensordot, kron, file I/O,
   datetime/busday, and the submodules ma, char, polynomial and testing. Asking for one gives a clear
