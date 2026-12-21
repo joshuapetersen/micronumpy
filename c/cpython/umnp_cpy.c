@@ -263,14 +263,6 @@ static double psum(const double *a, Py_ssize_t n) {
     Py_ssize_t h = (n / 2) & ~(Py_ssize_t)7;
     return psum(a, h) + psum(a + h, n - h);
 }
-static PyObject *py_fsum(PyObject *self, PyObject *o) {
-    Py_buffer a; if (gb(o,&a,0)) return NULL;
-    double s; Py_ssize_t n = a.len / 8;
-    Py_BEGIN_ALLOW_THREADS
-    s = psum((const double *)a.buf, n);
-    Py_END_ALLOW_THREADS
-    PyBuffer_Release(&a); return PyFloat_FromDouble(s);
-}
 // dot in AVX2: four vector accumulators of four doubles, fused multiply-add (2026-12-20: numpy's dot is vector code; a scalar loop lost to it)
 #include <immintrin.h>
 #include <intrin.h>
@@ -309,19 +301,6 @@ static double dot_avx(const double *A, const double *B, Py_ssize_t n) {
     double s = (v[0] + v[1]) + (v[2] + v[3]);
     for (; i < n; i++) s += A[i] * B[i];
     return s;
-}
-static PyObject *py_dot(PyObject *self, PyObject *args) {
-    PyObject *ao, *bo; if (!PyArg_ParseTuple(args, "OO", &ao, &bo)) return NULL;
-    Py_buffer a, b; if (gb(ao,&a,0)) return NULL;
-    if (gb(bo,&b,0)) { PyBuffer_Release(&a); return NULL; }
-    if (a.len != b.len) { PyBuffer_Release(&a); PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "umnp_cpy.dot: same length"); return NULL; }
-    Py_ssize_t n = a.len / 8; const double *A = a.buf, *B = b.buf; double s;
-    if (n >= 4096) {
-        Py_BEGIN_ALLOW_THREADS
-        s = dot_avx(A, B, n);
-        Py_END_ALLOW_THREADS
-    } else s = dot_avx(A, B, n);
-    PyBuffer_Release(&a); PyBuffer_Release(&b); return PyFloat_FromDouble(s);
 }
 static PyObject *py_matmul(PyObject *self, PyObject *args) {
     PyObject *ao, *bo, *oo; Py_ssize_t n, m, p;
@@ -445,15 +424,91 @@ static void run_scal(int op, const double *A, double s, double *O, Py_ssize_t n,
     }
 }
 
-// op(code, a, o, rev): a (op) o, or o (op) a when rev, for a float64 ndarray a and a float64 ndarray of a's shape or a number;
-// the answer is a new ndarray on a ring buffer. None when the operands are anything else (micronumpy then does it its own way).
-static PyObject *py_op(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
-    if (nargs != 4 || !g_nd_type) { PyErr_SetString(PyExc_TypeError, "umnp_cpy.op(code, a, o, rev) after setup"); return NULL; }
-    int code = (int)PyLong_AsLong(args[0]); int rev = PyObject_IsTrue(args[3]);
+// ---- 2026-12-21, his word "not fast enough": every elementwise operation and the sum in AVX2 (four doubles at a time, two
+// vectors per step), and + - * / entered straight from Python into C with no Python function in between (dunder()).
+#define V_BIN(OPF, SOP) \
+    for (; i + 8 <= n; i += 8) { \
+        _mm256_storeu_pd(O + i, OPF(_mm256_loadu_pd(A + i), _mm256_loadu_pd(B + i))); \
+        _mm256_storeu_pd(O + i + 4, OPF(_mm256_loadu_pd(A + i + 4), _mm256_loadu_pd(B + i + 4))); } \
+    for (; i < n; i++) O[i] = A[i] SOP B[i];
+static void bin_avx(int op, const double *A, const double *B, double *O, Py_ssize_t n) {
+    Py_ssize_t i = 0;
+    switch (op) {
+        case 0: V_BIN(_mm256_add_pd, +) break;
+        case 1: V_BIN(_mm256_sub_pd, -) break;
+        case 2: V_BIN(_mm256_mul_pd, *) break;
+        default: V_BIN(_mm256_div_pd, /) break;
+    }
+}
+#define V_SCA(OPF, SOP) \
+    if (!rev) { for (; i + 8 <= n; i += 8) { _mm256_storeu_pd(O + i, OPF(_mm256_loadu_pd(A + i), S)); \
+                                            _mm256_storeu_pd(O + i + 4, OPF(_mm256_loadu_pd(A + i + 4), S)); } \
+                for (; i < n; i++) O[i] = A[i] SOP s; } \
+    else      { for (; i + 8 <= n; i += 8) { _mm256_storeu_pd(O + i, OPF(S, _mm256_loadu_pd(A + i))); \
+                                            _mm256_storeu_pd(O + i + 4, OPF(S, _mm256_loadu_pd(A + i + 4))); } \
+                for (; i < n; i++) O[i] = s SOP A[i]; }
+static void scal_avx(int op, const double *A, double s, double *O, Py_ssize_t n, int rev) {
+    Py_ssize_t i = 0; __m256d S = _mm256_set1_pd(s);
+    switch (op) {
+        case 0: V_SCA(_mm256_add_pd, +) break;
+        case 1: V_SCA(_mm256_sub_pd, -) break;
+        case 2: V_SCA(_mm256_mul_pd, *) break;
+        default: V_SCA(_mm256_div_pd, /) break;
+    }
+}
+static double sum_avx(const double *A, Py_ssize_t n) {
+    if (!have_avx2_fma()) return psum(A, n);
+    __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd(), s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
+    Py_ssize_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = _mm256_add_pd(s0, _mm256_loadu_pd(A + i));      s1 = _mm256_add_pd(s1, _mm256_loadu_pd(A + i + 4));
+        s2 = _mm256_add_pd(s2, _mm256_loadu_pd(A + i + 8));  s3 = _mm256_add_pd(s3, _mm256_loadu_pd(A + i + 12));
+    }
+    double v[4]; _mm256_storeu_pd(v, _mm256_add_pd(_mm256_add_pd(s0, s1), _mm256_add_pd(s2, s3)));
+    double s = (v[0] + v[1]) + (v[2] + v[3]);
+    for (; i < n; i++) s += A[i];
+    return s;
+}
+
+// one piece of work on [lo, hi): kind 0 elementwise (O = A op B, or A op s), 1 sum of A, 2 dot of A and B; a sum lands in res
+typedef struct { int kind, code, scal, rev; const double *A, *B; double s; double *O; Py_ssize_t lo, hi; double res; } job_t;
+static void job_run(job_t *j) {
+    Py_ssize_t n = j->hi - j->lo; const double *A = j->A + j->lo; const double *B = j->B ? j->B + j->lo : NULL;
+    if (j->kind == 1) { j->res = sum_avx(A, n); return; }
+    if (j->kind == 2) { j->res = dot_avx(A, B, n); return; }
+    double *O = j->O + j->lo;
+    if (have_avx2_fma()) { if (j->scal) scal_avx(j->code, A, j->s, O, n, j->rev); else bin_avx(j->code, A, B, O, n); }
+    else { if (j->scal) run_scal(j->code, A, j->s, O, n, j->rev); else run_bin(j->code, A, B, O, n); }
+}
+// run a job, with the GIL released when it is long enough to be worth it. (2026-12-21: splitting it across both cores was measured
+// and lost at every size from 8,192 to 400,000 values: handing work to a second thread costs about 12 us, and at large sizes memory
+// speed, not the core, is the limit. So it runs on one core.)
+static void job_go(job_t *j) {
+    if (j->hi - j->lo < 4096) { job_run(j); return; }
+    Py_BEGIN_ALLOW_THREADS
+    job_run(j);
+    Py_END_ALLOW_THREADS
+}
+static PyObject *py_fsum2(PyObject *self, PyObject *o) {
+    Py_buffer a; if (gb(o, &a, 0)) return NULL;
+    job_t j = {1, 0, 0, 0, a.buf, NULL, 0, NULL, 0, a.len / 8, 0};
+    job_go(&j); PyBuffer_Release(&a); return PyFloat_FromDouble(j.res);
+}
+static PyObject *py_dot2(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs != 2) { PyErr_SetString(PyExc_TypeError, "dot(a, b)"); return NULL; }
+    Py_buffer a, b; if (gb(args[0], &a, 0)) return NULL;
+    if (gb(args[1], &b, 0)) { PyBuffer_Release(&a); return NULL; }
+    if (a.len != b.len) { PyBuffer_Release(&a); PyBuffer_Release(&b); PyErr_SetString(PyExc_ValueError, "umnp_cpy.dot: same length"); return NULL; }
+    job_t j = {2, 0, 0, 0, a.buf, b.buf, 0, NULL, 0, a.len / 8, 0};
+    job_go(&j); PyBuffer_Release(&a); PyBuffer_Release(&b); return PyFloat_FromDouble(j.res);
+}
+
+// a (op) o, or o (op) a when rev; the answer is a new ndarray on a ring buffer. Py_None (new reference) when the operands are not
+// for this path; NULL on an error.
+static PyObject *op_core(int code, PyObject *A_, PyObject *o, int rev) {
     PyObject *ad, *sh, *dt, *od = NULL, *sh2 = NULL, *dt2 = NULL, *out = NULL, *r = Py_None;
     Py_buffer a, b, w; int ga = 0, gbb = 0, gw = 0, scal = 0; double s = 0;
-    if (!nd_f64(args[1], &ad, &sh, &dt)) Py_RETURN_NONE;
-    PyObject *o = args[2];
+    if (!nd_f64(A_, &ad, &sh, &dt)) Py_RETURN_NONE;
     if (PyFloat_CheckExact(o)) { s = PyFloat_AS_DOUBLE(o); scal = 1; }
     else if (PyLong_CheckExact(o)) { s = PyLong_AsDouble(o); if (s == -1.0 && PyErr_Occurred()) { PyErr_Clear(); goto done; } scal = 1; }
     else {
@@ -467,14 +522,10 @@ static PyObject *py_op(PyObject *self, PyObject *const *args, Py_ssize_t nargs) 
     Py_ssize_t n = a.len / 8;
     out = ring_take(n);
     if (!out || gb(out, &w, 1)) { r = NULL; goto done; } gw = 1;
-    if (n >= 4096) {
-        Py_BEGIN_ALLOW_THREADS
-        if (scal) run_scal(code, a.buf, s, w.buf, n, rev);
-        else if (rev) run_bin(code, b.buf, a.buf, w.buf, n); else run_bin(code, a.buf, b.buf, w.buf, n);
-        Py_END_ALLOW_THREADS
-    } else {
-        if (scal) run_scal(code, a.buf, s, w.buf, n, rev);
-        else if (rev) run_bin(code, b.buf, a.buf, w.buf, n); else run_bin(code, a.buf, b.buf, w.buf, n);
+    {
+        job_t j = {0, code, scal, rev, a.buf, scal ? NULL : b.buf, s, w.buf, 0, n, 0};
+        if (!scal && rev) { j.A = b.buf; j.B = a.buf; }
+        job_go(&j);
     }
     PyBuffer_Release(&w); gw = 0;
     r = nd_make(sh, dt, out);
@@ -486,15 +537,58 @@ done:
     if (r == Py_None) Py_RETURN_NONE;
     return r;
 }
+// op(code, a, o, rev): as op_core, for micronumpy's Python side
+static PyObject *py_op(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    if (nargs != 4 || !g_nd_type) { PyErr_SetString(PyExc_TypeError, "umnp_cpy.op(code, a, o, rev) after setup"); return NULL; }
+    int rev = PyObject_IsTrue(args[3]); if (rev < 0) return NULL;
+    return op_core((int)PyLong_AsLong(args[0]), args[1], args[2], rev);
+}
+// dunder(code, rev, fallback): a method for ndarray (__add__ and the rest) that runs op_core in C and, when the operands are not for
+// it, calls the Python method it replaces
+typedef struct { PyObject_HEAD int code, rev; PyObject *fallback; } dunder_t;
+static void dunder_dealloc(PyObject *o) { Py_XDECREF(((dunder_t *)o)->fallback); Py_TYPE(o)->tp_free(o); }
+static PyObject *dunder_call(PyObject *self, PyObject *const *args, size_t nargsf, PyObject *kw);
+static PyTypeObject dunder_type = { PyVarObject_HEAD_INIT(NULL, 0) .tp_name = "umnp_cpy.dunder", .tp_basicsize = sizeof(dunder_t) + sizeof(vectorcallfunc) };
+typedef struct { dunder_t d; vectorcallfunc vc; } dunder_vc;
+static PyObject *dunder_call(PyObject *self, PyObject *const *args, size_t nargsf, PyObject *kw) {
+    dunder_t *d = (dunder_t *)self; Py_ssize_t n = PyVectorcall_NARGS(nargsf);
+    if (n == 2 && !kw) {
+        PyObject *r = op_core(d->code, args[0], args[1], d->rev);
+        if (r != Py_None) return r;
+        Py_DECREF(r);
+    }
+    return PyObject_Vectorcall(d->fallback, args, nargsf, kw);
+}
+static PyObject *dunder_get(PyObject *self, PyObject *obj, PyObject *type) {
+    if (obj == NULL || obj == Py_None) return Py_NewRef(self);
+    return PyMethod_New(self, obj);
+}
+static PyObject *py_dunder(PyObject *self, PyObject *args) {
+    int code, rev; PyObject *fb;
+    if (!PyArg_ParseTuple(args, "ipO", &code, &rev, &fb)) return NULL;
+    dunder_vc *d = PyObject_New(dunder_vc, &dunder_type); if (!d) return NULL;
+    d->d.code = code; d->d.rev = rev; d->d.fallback = Py_NewRef(fb); d->vc = dunder_call;
+    return (PyObject *)d;
+}
+static int dunder_ready(void) {
+    dunder_type.tp_basicsize = sizeof(dunder_vc);
+    dunder_type.tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_VECTORCALL | Py_TPFLAGS_METHOD_DESCRIPTOR;
+    dunder_type.tp_vectorcall_offset = offsetof(dunder_vc, vc);
+    dunder_type.tp_call = PyVectorcall_Call;
+    dunder_type.tp_descr_get = dunder_get;
+    dunder_type.tp_dealloc = dunder_dealloc;
+    return PyType_Ready(&dunder_type);
+}
 
 static PyMethodDef methods[] = {
     {"setup", py_setup, METH_VARARGS, "setup(ndarray_type, zero1): micronumpy hands over its ndarray type and array('d', [0.0])"},
     {"op", (PyCFunction)(void(*)(void))py_op, METH_FASTCALL, "op(code, a, o, rev): a (op) o as a new ndarray on a ring buffer, or None"},
+    {"dunder", py_dunder, METH_VARARGS, "dunder(code, rev, fallback): an ndarray method that runs + - * / in C, else calls fallback"},
     {"binop", py_binop, METH_VARARGS, "binop(op,a,b,out): out = a (op) b; op 0 add 1 sub 2 mul 3 div"},
     {"binop_scalar", py_binop_scalar, METH_VARARGS, "binop_scalar(op,a,s,out,rev): out = a (op) s, or s (op) a when rev"},
     {"axpby", py_axpby, METH_VARARGS, "axpby(sa,a,sb,b,out): out = sa*a + sb*b"},
-    {"fsum", py_fsum, METH_O, "fsum(a): sum, pairwise as numpy sums"},
-    {"dot", py_dot, METH_VARARGS, "dot(a,b): sum of a*b"},
+    {"fsum", py_fsum2, METH_O, "fsum(a): sum, AVX2 (pairwise blocks without it)"},
+    {"dot", (PyCFunction)(void(*)(void))py_dot2, METH_FASTCALL, "dot(a,b): sum of a*b, AVX2 FMA"},
     {"matmul", py_matmul, METH_VARARGS, "matmul(a,b,out,n,m,p): out (n x p) = a (n x m) @ b (m x p)"},
     {"matvec", py_matvec, METH_VARARGS, "matvec(a,x,out,n,m): out (n) = a (n x m) @ x (m)"},
     {"sumsq4_nogil", py_sumsq4_nogil, METH_VARARGS, "sumsq4_nogil(buf): sum of squares, 4 accumulators (vectorizable), GIL released"},
@@ -507,4 +601,7 @@ static PyMethodDef methods[] = {
     {NULL, NULL, 0, NULL}
 };
 static struct PyModuleDef moddef = { PyModuleDef_HEAD_INIT, "umnp_cpy", "Sarah's fused ring kernel", -1, methods };
-PyMODINIT_FUNC PyInit_umnp_cpy(void) { return PyModule_Create(&moddef); }
+PyMODINIT_FUNC PyInit_umnp_cpy(void) {
+    if (dunder_ready() < 0) return NULL;
+    return PyModule_Create(&moddef);
+}

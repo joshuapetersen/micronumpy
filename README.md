@@ -56,7 +56,8 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
   The fused one-pass `fma_sumsq_nogil` beat numpy with `out=` by 1.7x-3.3x (2026-12-13).
   Since 2026-12-20 it also carries micronumpy's own arithmetic on CPython: `op` makes the whole answer
   of `+ - * /` (array with array of one shape, or array with a number) in one call, on a buffer from his
-  ring (8 per size, reused once nothing holds it), and `dot` runs four AVX2 lanes. micronumpy loads it
+  ring (8 per size, reused once nothing holds it). `+ - * /`, the sum and `dot` run in AVX2, and
+  `+ - * /` on ndarray are C methods that call the Python ones only for other operands. micronumpy loads it
   from the package (`micronumpy/umnp_cpy.cp313-win_amd64.pyd`, Windows, CPython 3.13) or from the path,
   and falls back to pure Python without it.
 - **The double-ring pipeline** (`c/cpython/ring_pipeline.py`) is his ping-pong scheme.
@@ -68,24 +69,25 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
 
 - micronumpy against numpy, code written the ordinary way (`a + b`, `a * b + c`, `a.sum()`,
   `dot(a, b)`), float64, results checked equal to numpy's, best of 7 rounds with the order alternated,
-  `bench_race.py`. Final build, 2026-12-20 23:37, his 2-core PC with Sarah running, CPU 15 % busy.
-  The range is over this run and the two before it with the same code path, taken while the PC was
-  63-84 % busy:
+  `bench_race.py`. Build of 2026-12-21 00:40 (AVX2 on every elementwise operation and the sum, `+ - * /`
+  entering C with no Python step), his 2-core PC with Sarah running, CPU 10-12 % busy:
 
   | | 1,000 | 10,000 | 100,000 |
   |---|---|---|---|
-  | a+b | 1.83x faster (1.61-1.83) | 1.30x faster (1.20-1.30) | 1.09x, tie (1.09-1.23) |
-  | a\*b | 1.79x faster (1.48-1.82) | 1.07x, tie (1.00-1.21) | 1.11x faster (1.01-1.11) |
-  | a/b | 1.51x faster (1.20-1.51) | 1.11x faster (1.11-1.28) | 1.01x, tie (1.00-1.02) |
-  | a\*2.5 | 3.22x faster (2.02-3.22) | 1.47x faster (1.42-1.49) | 1.05x, tie (numpy 1.02x faster - 1.05) |
-  | a\*b+c | 1.79x faster (1.70-2.12) | 1.26x faster (1.19-1.26) | 6.90x faster (4.38-6.90) |
-  | a.sum() | 2.08x faster (1.89-2.08) | 1.42x faster (1.03-1.42) | 1.10x, tie (1.03-1.26) |
-  | dot(a,b) | 1.78x faster (1.58-1.78) | 1.26x faster (1.12-1.26) | 1.96x faster (1.60-2.52) |
+  | a+b | 1.97x faster | 1.30x faster | 1.05x, tie |
+  | a\*b | 2.13x faster | 1.27x faster | numpy 1.11x faster |
+  | a/b | 1.68x faster | 1.12x faster | 1.02x, tie |
+  | a\*2.5 | 3.98x faster | 1.88x faster | 1.09x, tie |
+  | a\*b+c | 1.77x faster | 1.27x faster | 5.93x faster |
+  | a.sum() | 2.84x faster | 2.77x faster | 3.40x faster |
+  | dot(a,b) | 1.93x faster | 1.26x faster | 1.80x faster |
 
-  Counting a cell within 1.10x as a tie: 16 clear wins, 5 ties, no clear loss. Single cells swung by up to
-  1.3x between runs on the busy PC; the one numpy win seen (a\*2.5 at 100,000, 1.02x) is inside a tie.
-  At 100,000 the elementwise operations are bound by memory speed for both, so they tie; the large
-  a\*b+c win is numpy asking the OS for fresh memory for each answer while his ring reuses it.
+  17 clear wins, 3 ties, 1 loss (a\*b at 100,000, 1.11x; the build before won that cell by 1.11x, so
+  it swings around even). At 100,000 one elementwise operation moves 2.4 MB, and both libraries run at
+  the speed the PC's cache can deliver it, so they tie; the a\*b+c win there is numpy asking the OS for
+  fresh memory for each answer while his ring reuses it. Splitting large arrays across both cores was
+  built and measured too and lost at every size (handing work to the second core costs about 12 us),
+  so it was taken out.
   numpy is C too, so being written in C is not what beats it: the gain comes from his designs, the
   ring buffer (answer buffers reused, no allocation per call), one call per operation, the fused
   one-pass kernels and the double-ring pipeline.
@@ -101,7 +103,8 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
 - The answer ring keeps up to 8 buffers per array length for the life of the process, and never more
   than 64 MB for all lengths together (past that, answers get plain fresh memory). That held memory is
   what buys the speed at large sizes.
-- `dot` uses AVX2 and FMA when the CPU has them (asked once with CPUID) and a plain loop otherwise.
+- `+ - * /`, the sum and `dot` use AVX2 and FMA when the CPU has them (asked once with CPUID) and
+  plain loops otherwise.
 - MicroPython was checked on the Windows port only, not on a device build.
 
 ---

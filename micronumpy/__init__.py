@@ -407,6 +407,11 @@ class ndarray:
 if _umnp is not None and hasattr(_umnp, "op"):
     _umnp.setup(ndarray, _array.array("d", [0.0]))
     _OP = _umnp.op
+    if hasattr(_umnp, "dunder"):   # 2026-12-21: + - * / enter C directly; the Python method stays as the way for other operands
+        for _nm, _code in (("add", 0), ("sub", 1), ("mul", 2), ("truediv", 3)):
+            for _r in (False, True):
+                _k = "__%s%s__" % ("r" if _r else "", _nm)
+                setattr(ndarray, _k, _umnp.dunder(_code, _r, getattr(ndarray, _k)))
 
 def _copy_buf(data, dn):
     if dn == "complex128":
