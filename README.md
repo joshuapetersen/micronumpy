@@ -54,6 +54,11 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
   Measured on numpy float64 arrays (2026-12-12), `fma_ring` (a*b+c) was 1.68x-6.4x faster than numpy
   as written, and 1.05x-1.39x faster than numpy with a preallocated `out=`.
   The fused one-pass `fma_sumsq_nogil` beat numpy with `out=` by 1.7x-3.3x (2026-12-13).
+  Since 2026-12-20 it also carries micronumpy's own arithmetic on CPython: `op` makes the whole answer
+  of `+ - * /` (array with array of one shape, or array with a number) in one call, on a buffer from his
+  ring (8 per size, reused once nothing holds it), and `dot` runs four AVX2 lanes. micronumpy loads it
+  from the package (`micronumpy/umnp_cpy.cp313-win_amd64.pyd`, Windows, CPython 3.13) or from the path,
+  and falls back to pure Python without it.
 - **The double-ring pipeline** (`c/cpython/ring_pipeline.py`) is his ping-pong scheme.
   One thread fills ring A while another drains ring B, and the two swap.
   The kernels release the GIL, so the two stages run on two cores.
@@ -61,11 +66,30 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
 
 ### Limits
 
-- At the level code is normally written, numpy is far faster than pure-Python micronumpy on a
-  desktop (a*b+c on 10k: numpy 12 us, micronumpy 765 us). numpy is C too, so being written in C is not
-  what beats it: the gain over numpy comes from his designs, the ring buffer (output slots reused, no
-  allocation per call), the fused one-pass kernels (no intermediate array) and the double-ring pipeline
-  (two stages on two cores).
+- micronumpy against numpy, code written the ordinary way (`a + b`, `a * b + c`, `a.sum()`,
+  `dot(a, b)`), float64, results checked equal to numpy's, best of 7 rounds with the order alternated,
+  2026-12-20 on his 2-core PC with Sarah running (CPU 63-84 % busy), `bench_race.py`:
+
+  | | 1,000 | 10,000 | 100,000 |
+  |---|---|---|---|
+  | a+b | 1.69x faster | 1.20x faster | 1.23x faster |
+  | a\*b | 1.82x faster | 1.00x (even) | 1.01x (even) |
+  | a/b | 1.51x faster | 1.28x faster | 1.02x (even) |
+  | a\*2.5 | 2.16x faster | 1.42x faster | numpy 1.02x faster (even) |
+  | a\*b+c | 1.70x faster | 1.19x faster | 4.38x faster |
+  | a.sum() | 1.95x faster | 1.03x faster | 1.26x faster |
+  | dot(a,b) | 1.58x faster | 1.12x faster | 1.60x faster |
+
+  20 of 21 won or even, 1 even loss. Earlier runs on the same busy PC swung by up to 1.3x either way
+  in single cells (one run had dot at 10,000 lose by 1.10x), so a cell within about 1.1x is a tie.
+  At 100,000 the elementwise operations are bound by memory speed for both, so they tie; the large
+  a\*b+c win is numpy asking the OS for fresh memory for each answer while his ring reuses it.
+  numpy is C too, so being written in C is not what beats it: the gain comes from his designs, the
+  ring buffer (answer buffers reused, no allocation per call), one call per operation, the fused
+  one-pass kernels and the double-ring pipeline.
+  Without the built module (pure-Python micronumpy) numpy is 100x-470x faster on the same tests.
+  Not yet on the C path: broadcasting between different shapes, int arrays, and every other function
+  (they work, at pure-Python speed).
   In MicroPython the main cost is allocation (about 97 % of an operation).
 - 183 numpy names are not built yet: svd and non-symmetric eig, einsum, tensordot, kron, file I/O,
   datetime/busday, and the submodules ma, char, polynomial and testing. Asking for one gives a clear

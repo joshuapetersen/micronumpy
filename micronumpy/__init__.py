@@ -37,7 +37,15 @@ _math = _MathShim()
 try:
     import umnp as _umnp          # native float64 kernels (MicroPython C module); absent on CPython
 except ImportError:
-    _umnp = None
+    try:
+        from . import umnp_cpy as _umnp   # 2026-12-20: the same kernels built for CPython (c/cpython), shipped in this package
+    except ImportError:
+        try:
+            import umnp_cpy as _umnp      # or built elsewhere on the path
+        except ImportError:
+            _umnp = None
+    if _umnp is not None and not hasattr(_umnp, "binop"):
+        _umnp = None                      # a folder or an older build of that name, not his kernels
 
 # --- buffer ring: reused float64 buffers by size (his ring.py / context blocks = numpy's datacache).
 # Allocation becomes a slot pop; a released array returns its buffer to the ring. No GC-heap churn.
@@ -48,7 +56,15 @@ def _take(n):
         return free.pop()
     return _array.array("d", bytes(n * 8))
 def _give(buf):
-    _POOL.setdefault(len(buf), []).append(buf)
+    free = _POOL.setdefault(len(buf), [])
+    if len(free) < _RING_SLOTS:          # his ring: a fixed number of slots per size, never an unbounded heap
+        free.append(buf)
+_RING_SLOTS = 8
+# 2026-12-20, his order "the whole point of build it was to make it faster then nump": on CPython, + - * / of float64 arrays (and of a
+# float64 array and a number) are made whole in his C kernels (umnp_cpy.op): the arithmetic, and the answer itself on a buffer of his
+# ring. A ring buffer is free again once nothing holds it, so a loop of arithmetic reuses the same few buffers. Anything else, and
+# MicroPython, go the way they went before.
+_OP = None
 def empty_pooled(shape):
     if isinstance(shape, int):
         shape = (shape,)
@@ -277,14 +293,54 @@ class ndarray:
         return self._data[self._flat_index(args)]
 
     # ---- arithmetic
-    def __add__(self, o): return _binop(self, o, lambda a, b: a + b, op_code=0)
-    def __radd__(self, o): return _binop(o, self, lambda a, b: a + b, op_code=0)
-    def __sub__(self, o): return _binop(self, o, lambda a, b: a - b, op_code=1)
-    def __rsub__(self, o): return _binop(o, self, lambda a, b: a - b, op_code=1)
-    def __mul__(self, o): return _binop(self, o, lambda a, b: a * b, op_code=2)
-    def __rmul__(self, o): return _binop(o, self, lambda a, b: a * b, op_code=2)
-    def __truediv__(self, o): return _binop(self, o, _div, force_float=True, op_code=3)
-    def __rtruediv__(self, o): return _binop(o, self, _div, force_float=True, op_code=3)
+    def __add__(self, o):
+        if _OP is not None:
+            r = _OP(0, self, o, False)
+            if r is not None:
+                return r
+        return _binop(self, o, lambda a, b: a + b, op_code=0)
+    def __radd__(self, o):
+        if _OP is not None:
+            r = _OP(0, self, o, True)
+            if r is not None:
+                return r
+        return _binop(o, self, lambda a, b: a + b, op_code=0)
+    def __sub__(self, o):
+        if _OP is not None:
+            r = _OP(1, self, o, False)
+            if r is not None:
+                return r
+        return _binop(self, o, lambda a, b: a - b, op_code=1)
+    def __rsub__(self, o):
+        if _OP is not None:
+            r = _OP(1, self, o, True)
+            if r is not None:
+                return r
+        return _binop(o, self, lambda a, b: a - b, op_code=1)
+    def __mul__(self, o):
+        if _OP is not None:
+            r = _OP(2, self, o, False)
+            if r is not None:
+                return r
+        return _binop(self, o, lambda a, b: a * b, op_code=2)
+    def __rmul__(self, o):
+        if _OP is not None:
+            r = _OP(2, self, o, True)
+            if r is not None:
+                return r
+        return _binop(o, self, lambda a, b: a * b, op_code=2)
+    def __truediv__(self, o):
+        if _OP is not None:
+            r = _OP(3, self, o, False)
+            if r is not None:
+                return r
+        return _binop(self, o, _div, force_float=True, op_code=3)
+    def __rtruediv__(self, o):
+        if _OP is not None:
+            r = _OP(3, self, o, True)
+            if r is not None:
+                return r
+        return _binop(o, self, _div, force_float=True, op_code=3)
     def __floordiv__(self, o): return _binop(self, o, _floordiv)
     def __rfloordiv__(self, o): return _binop(o, self, _floordiv)
     def __mod__(self, o): return _binop(self, o, _mod)
@@ -348,6 +404,10 @@ class ndarray:
 
 
 # ------------------------------------------------------------------ helpers
+if _umnp is not None and hasattr(_umnp, "op"):
+    _umnp.setup(ndarray, _array.array("d", [0.0]))
+    _OP = _umnp.op
+
 def _copy_buf(data, dn):
     if dn == "complex128":
         return list(data)
@@ -1292,9 +1352,14 @@ def take(a, idx, axis=None):
 
 
 def dot(a, b):
+    if (_OP is not None and a.__class__ is ndarray and b.__class__ is ndarray and a._dtype == "float64" and b._dtype == "float64"
+            and len(a._shape) == 1 and a._shape == b._shape):   # two float64 vectors: straight to his kernel (2026-12-20)
+        return _umnp.dot(a._data, b._data)
     a = asarray(a); b = asarray(b)
     import builtins
     if a.ndim == 1 and b.ndim == 1:
+        if _umnp is not None and a._dtype == "float64" and b._dtype == "float64" and hasattr(_umnp, "dot"):
+            return _umnp.dot(a._data, b._data)
         return builtins.sum(x * y for x, y in zip(a._data, b._data))
     if a.ndim == 2 and b.ndim == 1:
         n, m = a._shape
