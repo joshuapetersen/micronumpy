@@ -273,7 +273,29 @@ static PyObject *py_fsum(PyObject *self, PyObject *o) {
 }
 // dot in AVX2: four vector accumulators of four doubles, fused multiply-add (2026-12-20: numpy's dot is vector code; a scalar loop lost to it)
 #include <immintrin.h>
+#include <intrin.h>
+// AVX2 and FMA in the CPU and enabled by the OS, asked once; without them dot runs the plain four-accumulator loop
+static int g_avx = -1;
+static int have_avx2_fma(void) {
+    if (g_avx >= 0) return g_avx;
+    int r[4]; g_avx = 0;
+    __cpuid(r, 0); int maxleaf = r[0];
+    if (maxleaf >= 7) {
+        __cpuid(r, 1);
+        int fma = (r[2] >> 12) & 1, osx = (r[2] >> 27) & 1, avx = (r[2] >> 28) & 1;
+        if (fma && osx && avx && (_xgetbv(0) & 6) == 6) { __cpuidex(r, 7, 0); g_avx = (r[1] >> 5) & 1; }
+    }
+    return g_avx;
+}
+static double dot_plain(const double *A, const double *B, Py_ssize_t n) {
+    double r0 = 0, r1 = 0, r2 = 0, r3 = 0, s; Py_ssize_t i = 0;
+    for (; i + 4 <= n; i += 4) { r0 += A[i]*B[i]; r1 += A[i+1]*B[i+1]; r2 += A[i+2]*B[i+2]; r3 += A[i+3]*B[i+3]; }
+    s = (r0 + r1) + (r2 + r3);
+    for (; i < n; i++) s += A[i]*B[i];
+    return s;
+}
 static double dot_avx(const double *A, const double *B, Py_ssize_t n) {
+    if (!have_avx2_fma()) return dot_plain(A, B, n);
     __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd(), s2 = _mm256_setzero_pd(), s3 = _mm256_setzero_pd();
     Py_ssize_t i = 0;
     for (; i + 16 <= n; i += 16) {
@@ -343,6 +365,8 @@ static PyObject *py_matvec(PyObject *self, PyObject *args) {
 // array that used it, and every view of it, are gone. So nothing runs when an answer is dropped, and a loop of arithmetic reuses
 // the same few buffers instead of fresh memory. micronumpy hands over its ndarray type and a one-value float64 array at import.
 #define RING_SLOTS 8
+#define RING_BYTES_MAX (64LL * 1024 * 1024)   // all rings together never hold more than 64 MB; past it an answer gets plain fresh memory
+static long long g_ring_bytes = 0;
 static PyObject *g_nd_type = NULL, *g_zero1 = NULL, *g_rings = NULL;
 static PyObject *s_data = NULL, *s_shape = NULL, *s_dtype = NULL, *s_f64 = NULL;
 
@@ -372,7 +396,9 @@ static PyObject *ring_take(Py_ssize_t n) {
         if (Py_REFCNT(b) == 1) return Py_NewRef(b);
     }
     PyObject *b = PySequence_Repeat(g_zero1, n);
-    if (b && k < RING_SLOTS) PyList_Append(lst, b);
+    if (b && k < RING_SLOTS && g_ring_bytes + 8LL * n <= RING_BYTES_MAX) {
+        if (PyList_Append(lst, b) == 0) g_ring_bytes += 8LL * n; else PyErr_Clear();
+    }
     return b;
 }
 

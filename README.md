@@ -68,20 +68,22 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
 
 - micronumpy against numpy, code written the ordinary way (`a + b`, `a * b + c`, `a.sum()`,
   `dot(a, b)`), float64, results checked equal to numpy's, best of 7 rounds with the order alternated,
-  2026-12-20 on his 2-core PC with Sarah running (CPU 63-84 % busy), `bench_race.py`:
+  `bench_race.py`. Final build, 2026-12-20 23:37, his 2-core PC with Sarah running, CPU 15 % busy.
+  The range is over this run and the two before it with the same code path, taken while the PC was
+  63-84 % busy:
 
   | | 1,000 | 10,000 | 100,000 |
   |---|---|---|---|
-  | a+b | 1.69x faster | 1.20x faster | 1.23x faster |
-  | a\*b | 1.82x faster | 1.00x (even) | 1.01x (even) |
-  | a/b | 1.51x faster | 1.28x faster | 1.02x (even) |
-  | a\*2.5 | 2.16x faster | 1.42x faster | numpy 1.02x faster (even) |
-  | a\*b+c | 1.70x faster | 1.19x faster | 4.38x faster |
-  | a.sum() | 1.95x faster | 1.03x faster | 1.26x faster |
-  | dot(a,b) | 1.58x faster | 1.12x faster | 1.60x faster |
+  | a+b | 1.83x faster (1.61-1.83) | 1.30x faster (1.20-1.30) | 1.09x, tie (1.09-1.23) |
+  | a\*b | 1.79x faster (1.48-1.82) | 1.07x, tie (1.00-1.21) | 1.11x faster (1.01-1.11) |
+  | a/b | 1.51x faster (1.20-1.51) | 1.11x faster (1.11-1.28) | 1.01x, tie (1.00-1.02) |
+  | a\*2.5 | 3.22x faster (2.02-3.22) | 1.47x faster (1.42-1.49) | 1.05x, tie (numpy 1.02x faster - 1.05) |
+  | a\*b+c | 1.79x faster (1.70-2.12) | 1.26x faster (1.19-1.26) | 6.90x faster (4.38-6.90) |
+  | a.sum() | 2.08x faster (1.89-2.08) | 1.42x faster (1.03-1.42) | 1.10x, tie (1.03-1.26) |
+  | dot(a,b) | 1.78x faster (1.58-1.78) | 1.26x faster (1.12-1.26) | 1.96x faster (1.60-2.52) |
 
-  20 of 21 won or even, 1 even loss. Earlier runs on the same busy PC swung by up to 1.3x either way
-  in single cells (one run had dot at 10,000 lose by 1.10x), so a cell within about 1.1x is a tie.
+  Counting a cell within 1.10x as a tie: 16 clear wins, 5 ties, no clear loss. Single cells swung by up to
+  1.3x between runs on the busy PC; the one numpy win seen (a\*2.5 at 100,000, 1.02x) is inside a tie.
   At 100,000 the elementwise operations are bound by memory speed for both, so they tie; the large
   a\*b+c win is numpy asking the OS for fresh memory for each answer while his ring reuses it.
   numpy is C too, so being written in C is not what beats it: the gain comes from his designs, the
@@ -96,6 +98,10 @@ To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy
   "not built yet" error rather than a silent failure.
 - `random` does not reproduce numpy's exact random stream.
 - `fma_ring` uses one shared ring. Two threads calling it at once can get wrong results.
+- The answer ring keeps up to 8 buffers per array length for the life of the process, and never more
+  than 64 MB for all lengths together (past that, answers get plain fresh memory). That held memory is
+  what buys the speed at large sizes.
+- `dot` uses AVX2 and FMA when the CPU has them (asked once with CPUID) and a plain loop otherwise.
 - MicroPython was checked on the Windows port only, not on a device build.
 
 ---
