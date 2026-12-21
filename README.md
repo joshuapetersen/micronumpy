@@ -3,7 +3,8 @@
 This repo holds two projects built for Sarah, Joshua Petersen's AI, to cut her compute cost:
 
 1. **micronumpy**: a numpy-compatible array library that runs under MicroPython and
-   CPython, with optional C kernels, among them his fused ring kernel.
+   CPython, with optional C kernels, among them his fused ring kernel. With the kernels built it is
+   faster than numpy on ordinary arithmetic (figures under *Limits* below).
 2. **Dpython**: CPython 3.13.15 with his ring hand-off built into the GIL (folder `dpython/`).
 
 Both come from the same idea of his, the ring: a fixed set of slots used in turn.
@@ -16,7 +17,8 @@ In Dpython it is a ring of waiting threads, so the GIL is handed over in order.
 | `c/umnp.c` | C kernel for MicroPython (see `c/README.md`) |
 | `c/cpython/` | the fused ring kernel as a CPython extension, plus the double-ring pipeline (see `c/cpython/README.md`) |
 | `dpython/` | the ring-GIL patch for CPython, its benchmarks and results (see `dpython/README.md`) |
-| `verify.py`, `verify2.py`, `verify_upy.py`, `bench.py` | checks against real numpy, and a benchmark |
+| `verify.py`, `verify2.py`, `verify_upy.py` | checks against real numpy |
+| `bench_race.py`, `bench.py` | micronumpy racing numpy (results checked equal first), and the older kernel benchmark |
 
 ---
 
@@ -32,13 +34,28 @@ MicroPython and small devices. Code written as `import numpy as np` runs against
 - `micronumpy/linalg.py`: norm, inv, solve, det, lstsq, pinv, eigh/eigvalsh (Jacobi)
 - `micronumpy/random.py`: Generator/RandomState (SplitMix64 and Box-Muller)
 
-### State (checked 2026-12-17)
+### State (checked 2026-12-21, with the C kernels on)
 
 - Coverage: 311 of the 494 public top-level names of numpy 2.5.3.
 - `verify.py`: 107/107 checks pass against numpy.
 - `verify2.py`: 76/76 checks pass against numpy.
 - `verify_upy.py`: 54/54 pass in CPython and 54/54 in MicroPython
   (v1.30.0-preview, Windows port, built from source).
+
+### Running the tests
+
+From this folder, with numpy installed for the comparisons:
+
+```
+python verify.py          # 107 checks against numpy
+python verify2.py         # 76 checks of the _extra batch against numpy
+python verify_upy.py      # 54 checks; also runs under MicroPython: micropython verify_upy.py
+python bench_race.py      # micronumpy against numpy at 1,000 / 10,000 / 100,000 values
+```
+
+`micronumpy` loads the C kernels from `micronumpy/umnp_cpy.cp313-win_amd64.pyd` (Windows, CPython 3.13)
+when it is there, and runs pure Python when it is not. To build them for another system:
+`cd c/cpython && python setup.py build_ext --inplace`, then copy the built module into `micronumpy/`.
 
 To use it in MicroPython, add this folder to `sys.path`, then `import micronumpy as np`.
 
